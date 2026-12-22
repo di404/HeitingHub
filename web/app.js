@@ -199,9 +199,9 @@ class Channel {
   tune() {
     const solos = [...channels.values()].filter((channel) => channel.solo).length;
     const open = solos ? this.solo : !this.muted;
-    const gain = open ? taper(this.volume) : 0;
-    this.strip.set(gain);
-    this.audible = gain > 0.0005;
+    const gain = taper(this.volume);
+    this.strip.set(gain, open);
+    this.audible = open && gain > 0.0005;
     this.fader.set(this.volume);
     this.readout.textContent = this.volume;
     this.readout.classList.toggle('boosted', this.volume > FULL);
@@ -768,7 +768,7 @@ function paint(time) {
   for (const channel of channels.values()) {
     const level = channel.strip.meter.read();
     drawMeter(channel.canvas, channel.strip.meter, channel.audible);
-    const glow = channel.audible ? Math.max(0, level - 0.35) / 0.65 * Math.min(1, channel.strip.gain * 1.6) : 0;
+    const glow = channel.audible ? Math.max(0, level - 0.35) / 0.65 : 0;
     channel.glow.style.opacity = glow.toFixed(2);
     if (frame % 12 === 0) channel.paintChat();
   }

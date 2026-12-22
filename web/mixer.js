@@ -64,12 +64,15 @@ export function createFeed() {
   };
 }
 
+// The meter sits after the fader, so channels can be balanced by eye, and before
+// the mute, so a muted channel still shows how loud it would be.
 export class Strip {
   constructor() {
     this.input = new GainNode(context);
     this.fader = new GainNode(context, { gain: 0 });
-    this.input.connect(this.fader).connect(masterGain);
-    this.meter = new Meter(this.input);
+    this.mute = new GainNode(context, { gain: 0 });
+    this.input.connect(this.fader).connect(this.mute).connect(masterGain);
+    this.meter = new Meter(this.fader);
   }
 
   // attach adds a player's sound, silent until opened. A closed one fades out
@@ -86,12 +89,12 @@ export class Strip {
     };
   }
 
-  set(gain) {
-    this.gain = gain;
+  set(gain, open) {
     glide(this.fader.gain, gain);
+    glide(this.mute.gain, open ? 1 : 0);
   }
 
   close() {
-    for (const node of [this.input, this.fader]) node.disconnect();
+    for (const node of [this.input, this.fader, this.mute]) node.disconnect();
   }
 }
