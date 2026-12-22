@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<title>黑听 Hub</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="picking">
+<header id="topbar">
+  <button id="show-video" class="toggle">画面</button>
+  <button id="show-danmu" class="toggle">弹幕</button>
+  <button id="show-rooms" class="toggle">房间列表</button>
+</header>
+<div id="body">
+  <div id="deck">
+    <main id="stage"><div id="split" role="separator" aria-label="调整画面大小"></div></main>
+    <div id="divider" role="separator" aria-label="调整混音台高度"></div>
+    <footer id="console"><div id="strips"></div></footer>
+  </div>
+  <aside id="rooms">
+    <form id="add-room">
+      <input name="room" placeholder="房间号或直播间链接" autocomplete="off" spellcheck="false" aria-label="房间号或直播间链接">
+      <button>添加</button>
+    </form>
+    <div id="room-list">
+      <p id="notice"></p>
+      <div id="live-rooms"></div>
+      <h2 id="offline-title">未开播</h2>
+      <div id="offline-rooms"></div>
+    </div>
+  </aside>
+</div>
+<dialog id="login">
+  <img id="login-code" alt="登录二维码">
+  <p id="login-status"></p>
+  <button id="login-cancel">取消</button>
+</dialog>
+<div id="toast" role="status"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
