@@ -2,6 +2,10 @@
 
 在一个窗口里同时看多个 B 站直播间，并分别调节每个直播间的音量。房间列表和登录状态与 [HeitingTUI](https://github.com/di404/HeitingTUI) 共用。
 
+![五个直播间同时播放](docs/grid.webp)
+
+![放大其中一个直播间](docs/focus.webp)
+
 ## 安装
 
 需要 macOS 26 或更高版本、Go 1.26 和 Xcode 命令行工具。
