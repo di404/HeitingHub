@@ -13,8 +13,9 @@ export function el(tag, props = {}, ...children) {
 }
 
 // control wires dragging, the wheel, arrow keys and double-click-to-reset.
-// position(event, start) turns a pointer position into a value.
-function control(node, { label, min, max, step, reset, position, render, change }) {
+// track() measures the control as a drag begins, and position(event, start)
+// turns a pointer position into a value.
+function control(node, { label, min, max, step, reset, track, position, render, change }) {
   let value = reset;
   const set = (next, notify = true) => {
     value = clamp(Math.round(next), min, max);
@@ -33,7 +34,7 @@ function control(node, { label, min, max, step, reset, position, render, change 
     if (event.button !== 0) return;
     event.preventDefault();
     node.setPointerCapture(event.pointerId);
-    const start = { y: event.clientY, value };
+    const start = { y: event.clientY, value, ...track() };
     const move = (e) => set(position(e, start));
     if (!event.target.closest('.cap')) move(event);
     else start.grabbed = true;
@@ -71,8 +72,8 @@ const CAP = 26; // length of the fader cap along its track
 
 // detent is a value the cap settles on when dragged close to it.
 export function fader({ label, reset, change, min = 0, max = 100, detent }) {
-  const cap = el('div', { className: 'cap' });
-  const node = el('div', { className: 'fader' }, el('div', { className: 'groove' }), cap);
+  const carriage = el('div', { className: 'carriage' }, el('div', { className: 'cap' }));
+  const node = el('div', { className: 'fader' }, el('div', { className: 'groove' }), carriage);
   const range = max - min;
   node.style.setProperty('--ticks', range / 10);
   if (detent !== undefined) {
@@ -81,15 +82,17 @@ export function fader({ label, reset, change, min = 0, max = 100, detent }) {
   }
   return control(node, {
     label, reset, change, min, max, step: 2,
+    track() {
+      const { bottom, height } = node.getBoundingClientRect();
+      return { bottom, travel: height - CAP };
+    },
     position(event, start) {
-      const box = node.getBoundingClientRect();
-      const travel = box.height - CAP;
       const value = start.grabbed
-        ? start.value + (start.y - event.clientY) / travel * range
-        : min + (box.bottom - event.clientY - CAP / 2) / travel * range;
+        ? start.value + (start.y - event.clientY) / start.travel * range
+        : min + (start.bottom - event.clientY - CAP / 2) / start.travel * range;
       return Math.abs(value - detent) < range * 0.025 ? detent : value;
     },
-    render(value) { node.style.setProperty('--at', (value - min) / range); },
+    render(value) { carriage.style.transform = `translateY(${(min - value) / range * 100}%)`; },
   });
 }
 

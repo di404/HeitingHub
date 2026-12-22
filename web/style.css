@@ -123,8 +123,14 @@ button { border: 0; background: none; padding: 0; }
 }
 .fader.marked::after { content: ""; position: absolute; left: 0; right: 0; height: 2px; bottom: calc(12px + var(--mark) * (100% - 26px)); background: #a9a9b0; }
 .groove { position: absolute; z-index: 1; left: 50%; top: 6px; bottom: 6px; width: 6px; margin-left: -3px; border-radius: 3px; background: #08080a; box-shadow: 0 0 0 2px #1d1d20, 0 1px 0 2px #37373d; }
+/* The carriage is as tall as the cap's travel, so moving it by a percentage of
+   its own height moves the cap without a layout or a repaint. */
+.carriage { position: absolute; z-index: 1; inset: 26px 5px 0; will-change: transform; pointer-events: none; }
+/* WebKit halves the page's frame rate in Low Power Mode. The compositor still
+   runs at full rate and fills in the movement between two frames. */
+.half-rate .carriage { transition: transform 40ms linear; }
 .cap {
-  position: absolute; z-index: 1; left: 5px; right: 5px; height: 26px; bottom: calc(var(--at, 0) * (100% - 26px)); border-radius: 4px;
+  position: absolute; left: 0; right: 0; bottom: 0; height: 26px; border-radius: 4px; pointer-events: auto;
   background: linear-gradient(#63636b, #3f3f45 42%, #ececee 42% 54%, #38383d 54%, #4a4a51);
   box-shadow: 0 3px 6px rgb(0 0 0 / .6), inset 0 1px rgb(255 255 255 / .25);
 }

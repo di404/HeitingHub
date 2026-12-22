@@ -753,9 +753,17 @@ function listen() {
 renderRooms();
 listen();
 
+// Meters are drawn on every other frame: 30 times a second, or 15 in Low Power
+// Mode, where the page only gets 30 frames and should save energy.
+let lastFrame = performance.now();
+let pace = 1000 / 60; // smoothed milliseconds between frames
 let frame = 0;
-function paint() {
+function paint(time) {
   requestAnimationFrame(paint);
+  // A pause, as when the window was hidden, says nothing about the pace.
+  pace += (Math.min(time - lastFrame, 50) - pace) * 0.05;
+  lastFrame = time;
+  document.body.classList.toggle('half-rate', pace > 25);
   if (++frame % 2) return;
   for (const channel of channels.values()) {
     const level = channel.strip.meter.read();
@@ -766,7 +774,7 @@ function paint() {
   }
   if (channels.size) master.meters.forEach((meter, i) => { meter.read(); drawMeter(masterCanvases[i], meter, true); });
 }
-paint();
+requestAnimationFrame(paint);
 
 // Outside the app window a browser only allows sound after a click.
 resume();
