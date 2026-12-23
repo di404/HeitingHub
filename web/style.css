@@ -32,6 +32,8 @@ button { border: 0; background: none; padding: 0; }
 .toggle { height: 26px; padding: 0 12px; border-radius: 6px; color: var(--muted); }
 .toggle:hover { background: var(--panel); }
 .toggle[aria-pressed=true] { background: var(--panel-high); color: var(--text); }
+/* With the mixer folded away nothing else tells why there is no sound. */
+.no-mixer #show-mixer.muted { color: var(--red); }
 
 #body { flex: 1; min-height: 0; display: flex; }
 #deck { flex: 1; min-width: 0; display: flex; flex-direction: column; }
@@ -40,9 +42,15 @@ button { border: 0; background: none; padding: 0; }
 /* Stage */
 #stage { position: relative; flex: 1; min-height: 0; margin: 0 6px; }
 .tile {
-  position: absolute; overflow: hidden; border-radius: 6px; background: #000;
-  transition: left .28s, top .28s, width .28s, height .28s; transition-timing-function: cubic-bezier(.2, .8, .2, 1);
+  position: absolute; z-index: 0; overflow: hidden; border-radius: 6px; background: #000;
+  transition: left .28s, top .28s, width .28s, height .28s, z-index 0s .28s; transition-timing-function: cubic-bezier(.2, .8, .2, 1);
 }
+/* A dropped tile stays on top until it has reached its place. */
+.tile.dragging { z-index: 3; box-shadow: 0 0 0 1px rgb(255 255 255 / .25), 0 14px 36px rgb(0 0 0 / .65); transition: width .18s, height .18s; }
+.moving, .moving .tile { cursor: grabbing; }
+.moving .caption { visibility: hidden; }
+.slot { display: none; position: absolute; border: 2px solid var(--focus); border-radius: 6px; background: color-mix(in srgb, var(--focus) 14%, transparent); }
+.moving .slot { display: block; }
 .resizing .tile { transition: none; }
 #split { display: none; position: absolute; z-index: 2; top: 0; bottom: 0; width: 12px; margin-left: -3px; place-items: center; cursor: ew-resize; touch-action: none; }
 .split #split { display: grid; }
@@ -60,6 +68,11 @@ button { border: 0; background: none; padding: 0; }
 .screen video.live { opacity: 1; }
 .no-video .screen { visibility: hidden; }
 .status { position: absolute; inset: 0; display: grid; place-items: center; color: rgb(255 255 255 / .85); pointer-events: none; text-shadow: 0 1px 3px #000; }
+.badge {
+  position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 5px 14px; border-radius: 8px; background: rgb(0 0 0 / .72); color: #fff;
+  font: 600 15px/1.4 var(--digits); font-variant-numeric: tabular-nums; white-space: nowrap; opacity: 0; transition: opacity .16s; pointer-events: none;
+}
+.badge.shown { opacity: 1; }
 
 /* The caption only shows while the mouse moves over the picture. */
 .caption {
@@ -104,6 +117,7 @@ button { border: 0; background: none; padding: 0; }
 #divider::before { content: ""; width: 44px; height: 3px; border-radius: 2px; background: var(--line); }
 #divider:hover::before, .resizing #divider::before { background: var(--muted); }
 #console { flex: none; display: flex; margin: 0 6px 6px; border-radius: 8px; overflow: hidden; background: linear-gradient(#202024, #161618); box-shadow: inset 0 1px #35353b; }
+.no-mixer #console { display: none; }
 #strips { flex: 1; min-width: 0; display: flex; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: #55555c transparent; }
 /* Strips narrow to fit every open room, and only then start to scroll. */
 .strip { flex: 0 1 104px; min-width: 48px; container-type: inline-size; display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 11px 4px 10px; }

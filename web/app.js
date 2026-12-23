@@ -56,6 +56,7 @@ const state = {
   danmu: saved.danmu ?? true,
   sidebar: saved.sidebar ?? true,
   side: saved.side ?? null, // share of the stage for small tiles, if the user chose one
+  mixer: saved.mixer ?? true,
   consoleHeight: saved.consoleHeight ?? 214,
 };
 
@@ -71,8 +72,10 @@ function save() {
 
 const channels = new Map(); // room id -> Channel, in the order they were opened
 let rooms = [];
-let focused = null;
+let order = [];          // open channels as they are placed on the stage
+let small = new Set();   // those beside the large ones; empty while all are equal
 let selected = null;
+let drag = null;         // the tile being pressed or dragged
 
 // A Channel is an open room: its tile, its strip and its stream.
 class Channel {
@@ -96,13 +99,14 @@ class Channel {
     this.chat = el('div', { className: 'chat' });
     this.glow = el('div', { className: 'glow' });
     this.status = el('div', { className: 'status' });
+    this.badge = el('div', { className: 'badge' });
     this.tileName = el('strong');
     this.tileTitle = el('span', { className: 'title' });
     this.online = el('span', { className: 'online' });
     this.videoButton = iconButton('video', '只听声音', () => { this.audioOnly = !this.audioOnly; this.sync(); });
     this.loginButton = iconButton('user', '', () => (this.login ? this.setLogin(false) : withLogin(() => this.setLogin(true))));
     this.tile = el('article', { className: 'tile' },
-      this.cover, this.screen, this.chat, this.status, this.glow,
+      this.cover, this.screen, this.chat, this.status, this.glow, this.badge,
       el('div', { className: 'caption' },
         this.tileName, this.tileTitle, this.online,
         el('div', { className: 'tools' },
@@ -111,8 +115,11 @@ class Channel {
           iconButton('browser', '在浏览器打开', () => api('POST', `/api/rooms/${this.id}/open`).catch((e) => toast(e.message))),
           iconButton('focus', '放大', () => focus(this)),
           iconButton('close', '关闭', () => closeRoom(this)))));
-    this.tile.addEventListener('pointerdown', () => select(this));
-    this.tile.addEventListener('dblclick', (event) => { if (!event.target.closest('button')) focus(this); });
+    this.tile.addEventListener('pointerdown', (event) => { select(this); press(this, event); });
+    this.tile.addEventListener('pointermove', (event) => { if (drag?.channel === this) moveDrag(event); });
+    this.tile.addEventListener('pointerup', () => { if (drag?.channel === this) endDrag(true); });
+    this.tile.addEventListener('lostpointercapture', () => { if (drag?.channel === this) endDrag(false); });
+    this.tile.addEventListener('dblclick', (event) => { if (!event.target.closest('button') && !this.dragged) focus(this); });
     this.tile.addEventListener('wheel', (event) => {
       event.preventDefault();
       const steps = wheelStep(event);
@@ -161,6 +168,7 @@ class Channel {
     if (this.volume === FULL) delete state.volumes[this.id];
     else state.volumes[this.id] = this.volume;
     this.tune();
+    this.flash();
     save();
   }
 
@@ -168,6 +176,7 @@ class Channel {
     this.muted = !this.muted;
     if (this.muted) this.solo = false;
     tuneAll();
+    this.flash();
   }
 
   // Muting and soloing a room exclude each other.
@@ -175,6 +184,17 @@ class Channel {
     this.solo = !this.solo;
     if (this.solo) this.muted = false;
     tuneAll();
+    this.flash();
+  }
+
+  // flash shows the sound settings on the picture for a moment while the mixer,
+  // which would show them, is folded away.
+  flash() {
+    if (state.mixer) return;
+    this.badge.textContent = `${this.muted ? '静音' : this.solo ? '独听' : '音量'} ${this.volume}`;
+    this.badge.classList.add('shown');
+    clearTimeout(this.unflash);
+    this.unflash = setTimeout(() => this.badge.classList.remove('shown'), 1200);
   }
 
   // soloOnly switches over from whatever was soloed before.
@@ -313,6 +333,7 @@ class Channel {
   close() {
     clearTimeout(this.retry);
     clearTimeout(this.unsolo);
+    clearTimeout(this.unflash);
     discard(this.next);
     this.drop();
     this.strip.close();
@@ -350,6 +371,8 @@ function discard(player) {
 function openRoom(room) {
   const channel = new Channel(room);
   channels.set(room.id, channel);
+  order.push(channel);
+  if (small.size) small.add(channel);
   channel.sync();
   select(channel);
   arrange();
@@ -358,9 +381,12 @@ function openRoom(room) {
 }
 
 function closeRoom(channel) {
+  if (drag?.channel === channel) endDrag(false);
   channels.delete(channel.id);
   channel.close();
-  if (focused === channel) focused = null;
+  order = order.filter((other) => other !== channel);
+  small.delete(channel);
+  if (small.size === order.length) small.clear();
   if (selected === channel) select(null);
   arrange();
 }
@@ -380,8 +406,15 @@ function select(channel) {
   selected?.row.classList.add('selected');
 }
 
+// focus makes a channel the only large one, or all equal if it already was.
 function focus(channel) {
-  focused = focused === channel || channels.size < 2 ? null : channel;
+  const alone = small.size === order.length - 1 && !small.has(channel);
+  small = new Set(alone ? [] : order.filter((other) => other !== channel));
+  layout();
+}
+
+function unfocus() {
+  small.clear();
   layout();
 }
 
@@ -420,36 +453,141 @@ function pack(count, box) {
   return places;
 }
 
-function layout() {
+// arrangement works out where every tile goes. split is where the small tiles
+// begin, if there are any.
+function arrangement({ order, small }) {
   const stage = $('#stage');
   const box = { left: 0, top: 0, width: stage.clientWidth, height: stage.clientHeight };
-  const tiles = [...channels.values()];
-  if (!tiles.length || !box.width) return;
-  if (tiles.length < 2) focused = null;
-  const put = (channel, place) => {
-    for (const [key, value] of Object.entries(place)) channel.tile.style[key] = `${value}px`;
-    channel.tile.classList.toggle('small', Math.min(place.width, place.height * RATIO) < 380);
-  };
-  for (const channel of tiles) channel.tile.classList.toggle('focused', channel === focused);
-  stage.classList.toggle('single', tiles.length === 1);
-  stage.classList.toggle('split', Boolean(focused));
-  if (focused) {
-    const rest = tiles.filter((channel) => channel !== focused);
-    // The small tiles only get the width their pictures can use, and the large
-    // one gets what is left.
-    const { size, rows } = fit(rest.length, { ...box, width: box.width * (state.side ?? SIDE) });
-    const columns = Math.ceil(rest.length / rows);
-    const width = Math.min(box.width - columns * (size + GAP), box.height * RATIO);
-    put(focused, { ...box, width });
-    $('#split').style.left = `${width}px`;
-    const side = { ...box, left: width + GAP, width: box.width - width - GAP };
-    pack(rest.length, side).forEach((place, i) => put(rest[i], place));
-  } else {
-    pack(tiles.length, box).forEach((place, i) => put(tiles[i], place));
+  const places = new Map();
+  const place = (group, area) => pack(group.length, area).forEach((spot, i) => places.set(group[i], spot));
+  if (!small.size) {
+    place(order, box);
+    return { places, split: null };
   }
+  const large = order.filter((channel) => !small.has(channel));
+  const rest = order.filter((channel) => small.has(channel));
+  // The small tiles only get the width their pictures can use, and the large
+  // ones get what is left.
+  const { size, rows } = fit(rest.length, { ...box, width: box.width * (state.side ?? SIDE) });
+  const columns = Math.ceil(rest.length / rows);
+  const width = Math.min(box.width - columns * (size + GAP), large.length * (box.height * RATIO + GAP) - GAP);
+  place(large, { ...box, width });
+  place(rest, { ...box, left: width + GAP, width: box.width - width - GAP });
+  return { places, split: width };
 }
+
+function layout() {
+  const stage = $('#stage');
+  if (!order.length || !stage.clientWidth) return;
+  const moving = drag?.active ? drag : null;
+  if (moving) moving.view = preview(moving);
+  const view = moving?.view ?? { order, small };
+  const { places, split } = arrangement(view);
+  for (const [channel, place] of places) {
+    channel.tile.classList.toggle('focused', view.small.size > 0 && !view.small.has(channel));
+    if (channel === moving?.channel) { setPlace(slot, place); continue; }
+    setPlace(channel.tile, place);
+    channel.tile.classList.toggle('small', Math.min(place.width, place.height * RATIO) < 380);
+  }
+  stage.classList.toggle('single', order.length === 1);
+  stage.classList.toggle('split', split !== null);
+  if (split !== null) $('#split').style.left = `${split}px`;
+}
+
+function setPlace(node, place) {
+  for (const [key, value] of Object.entries(place)) node.style[key] = `${value}px`;
+}
+
+// ---- Dragging tiles ----
+
+// A tile dragged among the large ones joins them, and one dragged to the side
+// leaves them. The others make room during the drag, and nothing is kept until
+// the tile is dropped on the stage.
+
+const DRAG_START = 6;    // pixels before a press becomes a drag
+const DRAG_WIDTH = 260;
+const EDGE = 0.1;        // share of the stage that starts a side column when there is none
+const slot = el('div', { className: 'slot' });
+$('#stage').append(slot);
+
+function press(channel, event) {
+  if (event.button !== 0 || event.target.closest('button')) return;
+  channel.dragged = false;
+  if (order.length < 2) return;
+  channel.tile.setPointerCapture(event.pointerId);
+  drag = { channel, from: { x: event.clientX, y: event.clientY }, active: false };
+}
+
+function moveDrag({ clientX, clientY }) {
+  const { channel, from } = drag;
+  const { tile } = channel;
+  if (!drag.active && Math.hypot(clientX - from.x, clientY - from.y) < DRAG_START) return;
+  const stage = $('#stage').getBoundingClientRect();
+  drag.x = clientX - stage.left;
+  drag.y = clientY - stage.top;
+  if (!drag.active) {
+    drag.active = channel.dragged = true;
+    // The tile shrinks around the point it is held by.
+    const rect = tile.getBoundingClientRect();
+    const width = Math.min(rect.width, DRAG_WIDTH);
+    tile.style.transform = `translate(${(rect.left - from.x) / rect.width * 100}%, ${(rect.top - from.y) / rect.height * 100}%)`;
+    tile.style.width = `${width}px`;
+    tile.style.height = `${width / RATIO}px`;
+    tile.classList.add('dragging', 'small');
+    document.body.classList.add('moving');
+  }
+  tile.style.left = `${drag.x}px`;
+  tile.style.top = `${drag.y}px`;
+  layout();
+}
+
+function endDrag(keep) {
+  const { channel: { tile }, active, view } = drag;
+  drag = null;
+  if (!active) return;
+  if (keep) ({ order, small } = view);
+  // Swap the transform for the same position, so the tile glides from there.
+  const stage = $('#stage').getBoundingClientRect();
+  const rect = tile.getBoundingClientRect();
+  setPlace(tile, { left: rect.left - stage.left, top: rect.top - stage.top, width: rect.width, height: rect.height });
+  tile.style.transform = '';
+  tile.getBoundingClientRect();
+  tile.classList.remove('dragging');
+  document.body.classList.remove('moving');
+  layout();
+}
+
+// preview is the order and the small tiles that dropping here would lead to.
+function preview({ channel, x, y, view }) {
+  const now = { order, small };
+  const { clientWidth: width, clientHeight: height } = $('#stage');
+  if (x < 0 || y < 0 || x > width || y > height) return now;
+  const edge = arrangement(now).split ?? (view && arrangement(view).split) ?? width * (1 - EDGE);
+  const aside = x > edge;
+  const next = new Set(small);
+  if (aside) next.add(channel);
+  else next.delete(channel);
+  // With no large tile left, all are equal again.
+  if (next.size === order.length) return { order, small: new Set() };
+
+  // Places depend only on how many tiles there are, so the one under the
+  // pointer stays the same while the others move out of the way.
+  const { places } = arrangement({ order, small: next });
+  const group = order.filter((other) => next.has(other) === aside);
+  const distance = ({ left, top, width, height }) => Math.hypot(
+    Math.max(left - x, 0, x - left - width), Math.max(top - y, 0, y - top - height));
+  const gaps = group.map((other) => distance(places.get(other)));
+  const at = gaps.indexOf(Math.min(...gaps));
+  if (group[at] === channel) return { order, small: next };
+  const others = group.filter((other) => other !== channel);
+  const moved = order.filter((other) => other !== channel);
+  moved.splice(at < others.length ? moved.indexOf(others[at]) : moved.indexOf(others.at(-1)) + 1, 0, channel);
+  return { order: moved, small: next };
+}
+
 new ResizeObserver(layout).observe($('#stage'));
 
+const FOLD_BELOW = 100; // dragging the mixer smaller than this folds it away
 const setConsoleHeight = (height) => {
   state.consoleHeight = Math.round(Math.min(Math.max(height, 180), Math.min(440, innerHeight * 0.6)));
   $('#console').style.height = `${state.consoleHeight}px`;
@@ -473,9 +611,17 @@ function draggable(handle, start) {
   });
 }
 draggable($('#divider'), (event) => {
-  const from = event.clientY + state.consoleHeight;
-  return (e) => setConsoleHeight(from - e.clientY);
+  const before = state.consoleHeight;
+  const from = event.clientY + (state.mixer ? before : 0);
+  return (e) => {
+    const height = from - e.clientY;
+    state.mixer = height > FOLD_BELOW;
+    // Folding keeps the height to come back to.
+    setConsoleHeight(state.mixer ? height : before);
+    applyToggles();
+  };
 });
+$('#divider').addEventListener('dblclick', () => $('#show-mixer').click());
 draggable($('#split'), () => (e) => {
   const { right, width } = $('#stage').getBoundingClientRect();
   state.side = Math.min(0.6, Math.max(0.08, (right - e.clientX) / width));
@@ -526,6 +672,7 @@ function tuneMaster() {
   masterFader.set(volume);
   masterReadout.textContent = volume;
   masterMute.setAttribute('aria-pressed', muted);
+  $('#show-mixer').classList.toggle('muted', muted);
 }
 tuneMaster();
 
@@ -659,6 +806,8 @@ $('#login-cancel').onclick = () => $('#login').close();
 function applyToggles() {
   $('#show-video').setAttribute('aria-pressed', state.video);
   $('#show-danmu').setAttribute('aria-pressed', state.danmu);
+  $('#show-mixer').setAttribute('aria-pressed', state.mixer);
+  document.body.classList.toggle('no-mixer', !state.mixer);
   $('#show-rooms').setAttribute('aria-pressed', state.sidebar);
   document.body.classList.toggle('no-danmu', !state.danmu);
   document.body.classList.toggle('no-sidebar', !state.sidebar);
@@ -671,6 +820,7 @@ const toggle = (key, then) => () => {
 };
 $('#show-video').onclick = toggle('video', () => { for (const channel of channels.values()) channel.sync(); });
 $('#show-danmu').onclick = toggle('danmu', () => watchDanmu());
+$('#show-mixer').onclick = toggle('mixer', layout);
 $('#show-rooms').onclick = toggle('sidebar', layout);
 applyToggles();
 
@@ -687,11 +837,17 @@ addEventListener('contextmenu', (event) => { if (!event.target.closest('input'))
 
 addEventListener('keydown', (event) => {
   if (event.target.closest('input, dialog') || event.metaKey || event.ctrlKey || event.altKey || !channels.size) return;
+  if (drag?.active) {
+    if (event.key === 'Escape') endDrag(false);
+    event.preventDefault();
+    return;
+  }
   const all = [...channels.values()];
   const step = (by) => {
     const at = all.indexOf(selected);
     select(all[at < 0 ? 0 : (at + by + all.length) % all.length]);
     selected.row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    selected.flash();
   };
   const keys = {
     ArrowLeft: () => step(-1),
@@ -702,7 +858,8 @@ addEventListener('keydown', (event) => {
     s: () => (event.shiftKey ? selected?.soloOnly() : selected?.toggleSolo()),
     f: () => selected && focus(selected),
     0: () => masterMute.click(),
-    Escape: () => focused && focus(focused),
+    c: () => $('#show-mixer').click(),
+    Escape: unfocus,
   };
   const digit = /^[1-9]$/.test(event.key) && all[event.key - 1];
   const action = digit ? () => { select(digit); digit.toggleMute(); } : keys[event.key] ?? keys[event.key.toLowerCase()];
