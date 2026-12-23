@@ -84,7 +84,7 @@ class Channel {
     this.volume = state.volumes[room.id] ?? FULL;
     this.muted = false;
     this.solo = false;
-    this.audioOnly = false;
+    this.audioOnly = !state.video;
     this.login = Boolean(state.logins[room.id]);
     this.strip = new Strip();
     this.lines = [];
@@ -245,11 +245,11 @@ class Channel {
   // sync makes the stream match what the tile needs. A replacement plays
   // before the current stream is dropped, so switching leaves no silence.
   sync() {
-    const audioOnly = this.audioOnly || !state.video;
+    const { audioOnly } = this;
     this.tile.classList.toggle('no-video', audioOnly);
-    this.videoButton.hidden = !state.video;
-    this.videoButton.classList.toggle('off', this.audioOnly);
-    this.videoButton.title = this.audioOnly ? '显示画面' : '只听声音';
+    this.videoButton.classList.toggle('off', audioOnly);
+    this.videoButton.title = audioOnly ? '显示画面' : '只听声音';
+    this.videoButton.setAttribute('aria-label', this.videoButton.title);
     this.loginButton.classList.toggle('on', this.login);
     this.loginButton.title = this.login ? '正在使用登录状态，点击改为匿名' : '使用登录状态观看';
     this.loginButton.setAttribute('aria-label', '使用登录状态观看');
@@ -816,7 +816,12 @@ const toggle = (key, then) => () => {
   then();
   save();
 };
-$('#show-video').onclick = toggle('video', () => { for (const channel of channels.values()) channel.sync(); });
+$('#show-video').onclick = toggle('video', () => {
+  for (const channel of channels.values()) {
+    channel.audioOnly = !state.video;
+    channel.sync();
+  }
+});
 $('#show-danmu').onclick = toggle('danmu', () => watchDanmu());
 $('#show-mixer').onclick = toggle('mixer', layout);
 $('#show-rooms').onclick = toggle('sidebar', layout);
@@ -923,7 +928,7 @@ function paint(time) {
   for (const channel of channels.values()) {
     const level = channel.strip.meter.read();
     drawMeter(channel.canvas, channel.strip.meter, channel.audible);
-    const glow = channel.audible ? Math.max(0, level - 0.35) / 0.65 : 0;
+    const glow = channel.audible ? Math.max(0, level - 0.30) / 0.70 : 0;
     channel.glow.style.opacity = glow.toFixed(2);
     if (frame % 12 === 0) channel.paintChat();
   }
