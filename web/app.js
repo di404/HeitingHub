@@ -174,15 +174,12 @@ class Channel {
 
   toggleMute() {
     this.muted = !this.muted;
-    if (this.muted) this.solo = false;
-    tuneAll();
+    this.tune();
     this.flash();
   }
 
-  // Muting and soloing a room exclude each other.
   toggleSolo() {
     this.solo = !this.solo;
-    if (this.solo) this.muted = false;
     tuneAll();
     this.flash();
   }
@@ -191,7 +188,8 @@ class Channel {
   // which would show them, is folded away.
   flash() {
     if (state.mixer) return;
-    this.badge.textContent = `${this.muted ? '静音' : this.solo ? '独听' : '音量'} ${this.volume}`;
+    const mode = this.solo ? (this.muted ? '独听 · 静音' : '独听') : (this.muted ? '静音' : '音量');
+    this.badge.textContent = `${mode} ${this.volume}`;
     this.badge.classList.add('shown');
     clearTimeout(this.unflash);
     this.unflash = setTimeout(() => this.badge.classList.remove('shown'), 1200);
@@ -218,7 +216,7 @@ class Channel {
   // tune applies the settings to the sound and to the controls showing them.
   tune() {
     const solos = [...channels.values()].filter((channel) => channel.solo).length;
-    const open = solos ? this.solo : !this.muted;
+    const open = !this.muted && (solos === 0 || this.solo);
     const gain = taper(this.volume);
     this.strip.set(gain, open);
     this.audible = open && gain > 0.0005;
