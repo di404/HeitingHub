@@ -103,11 +103,13 @@ const OFF = '#212124';
 
 // Sizes are observed, since measuring on every frame would force a layout.
 const sizes = new WeakMap();
+const drawn = new WeakMap();
 const observer = new ResizeObserver((entries) => {
   for (const { target, contentRect: { width, height } } of entries) {
     target.width = Math.round(width * devicePixelRatio);
     target.height = Math.round(height * devicePixelRatio);
     sizes.set(target, { width, height });
+    drawn.delete(target);
   }
 });
 
@@ -122,12 +124,16 @@ export function meterCanvas() {
 export function drawMeter(canvas, meter, audible) {
   const { width, height } = sizes.get(canvas) ?? {};
   if (!width || !height) return;
-  const g = canvas.getContext('2d');
-  g.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
-  g.clearRect(0, 0, width, height);
   const count = Math.floor(height / SEGMENT);
   const lit = Math.round(meter.level * count);
   const peak = Math.round(meter.peak * count) - 1;
+  const prev = drawn.get(canvas);
+  if (prev && prev.lit === lit && prev.peak === peak && prev.audible === audible && prev.count === count) return;
+  drawn.set(canvas, { lit, peak, audible, count });
+
+  const g = canvas.getContext('2d');
+  g.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+  g.clearRect(0, 0, width, height);
   for (let i = 0; i < count; i++) {
     const share = i / count;
     const on = i < lit || (i === peak && peak > 0);

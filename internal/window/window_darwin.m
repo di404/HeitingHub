@@ -5,6 +5,8 @@
 @property(strong) NSURL *url;
 @property(strong) NSWindow *window;
 @property(strong) WKWebView *web;
+@property(assign) BOOL hasVisibility;
+@property(assign) BOOL lastVisible;
 @end
 
 @implementation HubDelegate
@@ -50,6 +52,28 @@
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
+
+- (void)syncVisibility {
+    BOOL visible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0
+        && !self.window.miniaturized
+        && !NSApp.hidden;
+    if (self.hasVisibility && visible == self.lastVisible) return;
+    self.hasVisibility = YES;
+    self.lastVisible = visible;
+    NSString *js = visible ? @"window.__hubSetVisible?.(true)" : @"window.__hubSetVisible?.(false)";
+    [self.web evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification *)note { [self syncVisibility]; }
+- (void)windowDidMiniaturize:(NSNotification *)note { [self syncVisibility]; }
+- (void)windowDidDeminiaturize:(NSNotification *)note { [self syncVisibility]; }
+- (void)applicationDidHide:(NSNotification *)note { [self syncVisibility]; }
+- (void)applicationDidUnhide:(NSNotification *)note { [self syncVisibility]; }
+
+- (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)navigation {
+    self.hasVisibility = NO;
+    [self syncVisibility];
+}
 
 // In full screen the title bar would cover the page's own top bar.
 - (void)windowWillEnterFullScreen:(NSNotification *)note {

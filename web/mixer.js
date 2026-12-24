@@ -95,6 +95,6 @@ export class Strip {
   }
 
   close() {
-    for (const node of [this.input, this.fader, this.mute]) node.disconnect();
+    for (const node of [this.input, this.fader, this.mute, this.meter.analyser]) node.disconnect();
   }
 }

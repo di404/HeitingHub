@@ -71,6 +71,13 @@ function save() {
 // ---- Channels ----
 
 const channels = new Map(); // room id -> Channel, in the order they were opened
+let pageVisible = !document.hidden;
+let rafId = 0;
+let lastFrame = 0;
+let lastPaint = 0;
+let lastChat = 0;
+let pace = 1000 / 60; // smoothed milliseconds between frames
+let halfRate = false;
 let rooms = [];
 let order = [];          // open channels as they are placed on the stage
 let small = new Set();   // those beside the large ones; empty while all are equal
@@ -88,6 +95,7 @@ class Channel {
     this.login = Boolean(state.logins[room.id]);
     this.strip = new Strip();
     this.lines = [];
+    this.glowOpacity = '0.00';
     this.buildTile();
     this.buildStrip();
     this.update(room);
@@ -264,7 +272,7 @@ class Channel {
     clearTimeout(this.retry);
     this.endedAt = 0;
     discard(this.next);
-    const next = this.next = new Player({ room: this.id, ...this.want }, {
+    const next = this.next = new Player({ room: this.id, visible: pageVisible, ...this.want }, {
       ready: () => {
         this.drop();
         this.next = null;
@@ -310,6 +318,7 @@ class Channel {
   // ---- Danmaku ----
 
   say({ name, text, color, emotes, sticker }) {
+    if (!pageVisible || !state.danmu) return;
     const line = el('p');
     if (name) line.append(el('b', { textContent: name }));
     if (sticker) line.append(el('img', { className: 'sticker', src: secure(sticker), alt: text }));
@@ -396,6 +405,7 @@ function arrange() {
   layout();
   watchDanmu();
   renderRooms();
+  syncLoop();
 }
 
 function select(channel) {
@@ -809,6 +819,7 @@ function applyToggles() {
   $('#show-rooms').setAttribute('aria-pressed', state.sidebar);
   document.body.classList.toggle('no-danmu', !state.danmu);
   document.body.classList.toggle('no-sidebar', !state.sidebar);
+  syncLoop();
 }
 const toggle = (key, then) => () => {
   state[key] = !state[key];
@@ -913,28 +924,80 @@ function listen() {
 renderRooms();
 listen();
 
-// Meters are drawn on every other frame: 30 times a second, or 15 in Low Power
-// Mode, where the page only gets 30 frames and should save energy.
-let lastFrame = performance.now();
-let pace = 1000 / 60; // smoothed milliseconds between frames
-let frame = 0;
-function paint(time) {
-  requestAnimationFrame(paint);
-  // A pause, as when the window was hidden, says nothing about the pace.
-  pace += (Math.min(time - lastFrame, 50) - pace) * 0.05;
-  lastFrame = time;
-  document.body.classList.toggle('half-rate', pace > 25);
-  if (++frame % 2) return;
+// Meters and glows run at most 20 times a second, and pause completely when the
+// window is hidden or no room is open, avoiding unnecessary GPU/WindowServer work.
+const PAINT_INTERVAL = 50; // milliseconds
+const CHAT_INTERVAL = 200; // milliseconds
+
+function setVisible(visible) {
+  visible = Boolean(visible);
+  if (pageVisible === visible) return;
+  pageVisible = visible;
   for (const channel of channels.values()) {
-    const level = channel.strip.meter.read();
-    drawMeter(channel.canvas, channel.strip.meter, channel.audible);
-    const glow = channel.audible ? Math.max(0, level - 0.30) / 0.70 : 0;
-    channel.glow.style.opacity = glow.toFixed(2);
-    if (frame % 12 === 0) channel.paintChat();
+    channel.player?.setVisible(visible);
+    channel.next?.setVisible(visible);
   }
-  if (channels.size) master.meters.forEach((meter, i) => { meter.read(); drawMeter(masterCanvases[i], meter, true); });
+  syncLoop();
 }
-requestAnimationFrame(paint);
+window.__hubSetVisible = setVisible;
+document.addEventListener('visibilitychange', () => setVisible(!document.hidden));
+
+function syncLoop() {
+  const shouldRun = pageVisible && channels.size > 0 && (state.mixer || channels.size > 1 || state.danmu);
+  if (shouldRun && !rafId) {
+    lastFrame = performance.now();
+    lastPaint = 0;
+    lastChat = 0;
+    rafId = requestAnimationFrame(paint);
+  } else if (!shouldRun && rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+}
+
+function paint(time) {
+  rafId = 0;
+  if (!pageVisible || !channels.size) return;
+  rafId = requestAnimationFrame(paint);
+
+  // A pause, as when the window was hidden, says nothing about the pace.
+  const dt = time - lastFrame;
+  if (dt > 0 && dt < 100) {
+    pace += (Math.min(dt, 50) - pace) * 0.05;
+    const isHalf = pace > 25;
+    if (isHalf !== halfRate) {
+      halfRate = isHalf;
+      document.body.classList.toggle('half-rate', halfRate);
+    }
+  }
+  lastFrame = time;
+
+  if (time - lastPaint < PAINT_INTERVAL) return;
+  lastPaint = time;
+
+  const showMeters = state.mixer;
+  const showGlow = channels.size > 1;
+  const paintChat = time - lastChat >= CHAT_INTERVAL;
+  if (paintChat) lastChat = time;
+
+  for (const channel of channels.values()) {
+    if (showMeters || showGlow) {
+      const level = channel.strip.meter.read();
+      if (showMeters) drawMeter(channel.canvas, channel.strip.meter, channel.audible);
+      if (showGlow) {
+        const glow = channel.audible ? Math.max(0, level - 0.30) / 0.70 : 0;
+        const opacity = glow.toFixed(2);
+        if (channel.glowOpacity !== opacity) {
+          channel.glowOpacity = opacity;
+          channel.glow.style.opacity = opacity;
+        }
+      }
+    }
+    if (paintChat) channel.paintChat();
+  }
+  if (showMeters) master.meters.forEach((meter, i) => { meter.read(); drawMeter(masterCanvases[i], meter, true); });
+}
+syncLoop();
 
 // Outside the app window a browser only allows sound after a click.
 resume();
