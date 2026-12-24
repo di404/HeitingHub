@@ -1,6 +1,7 @@
 package bili
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -29,6 +30,18 @@ type Danmu struct {
 	Emotes map[string]string
 	// Sticker is the image sent in place of text, if any.
 	Sticker string
+}
+
+// SuperChat is one paid highlighted message (SC).
+type SuperChat struct {
+	ID       uint64
+	UID      uint64
+	Name     string
+	Price    int
+	Message  string
+	Color    string
+	Duration int
+	EndTime  time.Time
 }
 
 // parseDanmu reads the positional DANMU_MSG payload. Its layout is undocumented
@@ -98,4 +111,86 @@ func parseSticker(basic []any) string {
 	sticker, _ := basic[13].(map[string]any)
 	address, _ := sticker["url"].(string)
 	return address
+}
+
+type rawSuperChat struct {
+	ID                    uint64 `json:"id"`
+	UID                   uint64 `json:"uid"`
+	Price                 int    `json:"price"`
+	Message               string `json:"message"`
+	MessageTrans          string `json:"message_trans"`
+	Time                  int    `json:"time"`
+	EndTime               int64  `json:"end_time"`
+	BackgroundBottomColor string `json:"background_bottom_color"`
+	BackgroundPriceColor  string `json:"background_price_color"`
+	UserInfo              struct {
+		Uname string `json:"uname"`
+	} `json:"user_info"`
+	UInfo struct {
+		Base struct {
+			Name string `json:"name"`
+		} `json:"base"`
+	} `json:"uinfo"`
+}
+
+func (r rawSuperChat) toSuperChat() *SuperChat {
+	text := strings.TrimSpace(r.Message)
+	if text == "" {
+		text = strings.TrimSpace(r.MessageTrans)
+	}
+	if text == "" {
+		return nil
+	}
+	name := r.UserInfo.Uname
+	if name == "" {
+		name = r.UInfo.Base.Name
+	}
+	color := r.BackgroundBottomColor
+	if color == "" {
+		color = r.BackgroundPriceColor
+	}
+	var endTime time.Time
+	if r.EndTime > 0 {
+		endTime = time.Unix(r.EndTime, 0)
+	}
+	return &SuperChat{
+		ID:       r.ID,
+		UID:      r.UID,
+		Name:     name,
+		Price:    r.Price,
+		Message:  text,
+		Color:    color,
+		Duration: r.Time,
+		EndTime:  endTime,
+	}
+}
+
+func parseSuperChat(raw json.RawMessage) *SuperChat {
+	var data rawSuperChat
+	if err := json.Unmarshal(raw, &data); err != nil {
+		slog.Warn("malformed superchat", "err", err)
+		return nil
+	}
+	return data.toSuperChat()
+}
+
+// GetSuperChats fetches currently active SuperChats for a room.
+func (c *Client) GetSuperChats(ctx context.Context, roomID uint64) ([]*SuperChat, error) {
+	if err := c.ensureBuvid(ctx); err != nil {
+		return nil, err
+	}
+	var resp struct {
+		List []rawSuperChat `json:"list"`
+	}
+	rawURL := fmt.Sprintf("https://api.live.bilibili.com/av/v1/SuperChat/getMessageList?room_id=%d", roomID)
+	if err := c.getJSON(ctx, rawURL, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]*SuperChat, 0, len(resp.List))
+	for _, item := range resp.List {
+		if sc := item.toSuperChat(); sc != nil {
+			out = append(out, sc)
+		}
+	}
+	return out, nil
 }

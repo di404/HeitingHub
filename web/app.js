@@ -3,11 +3,14 @@ import { Strip, master, resume, taper } from './mixer.js';
 import { drawMeter, el, fader, meterCanvas, wheelStep } from './controls.js';
 
 const $ = (selector) => document.querySelector(selector);
+const native = window.webkit?.messageHandlers?.window;
+if (!native) document.body.classList.add('web');
 const FULL = 100;        // plays a room exactly as loud as it is sent
 const MAX_VOLUME = 150;  // for rooms that are too quiet
 const DOUBLE_CLICK = 500; // milliseconds
 const UNSOLO_DELAY = 280;
 const CHAT_LINES = 5;
+const MAX_SC = 3;
 
 const ICONS = {
   video: '<path d="M2 4.5h8v7H2zM10 7l4-2v6l-4-2"/>',
@@ -95,6 +98,7 @@ class Channel {
     this.login = Boolean(state.logins[room.id]);
     this.strip = new Strip();
     this.lines = [];
+    this.scMap = new Map();
     this.glowOpacity = '0.00';
     this.buildTile();
     this.buildStrip();
@@ -104,7 +108,9 @@ class Channel {
   buildTile() {
     this.cover = el('div', { className: 'cover' });
     this.screen = el('div', { className: 'screen' });
+    this.superchats = el('div', { className: 'superchats' });
     this.chat = el('div', { className: 'chat' });
+    this.feed = el('div', { className: 'feed' }, this.superchats, this.chat);
     this.glow = el('div', { className: 'glow' });
     this.status = el('div', { className: 'status' });
     this.badge = el('div', { className: 'badge' });
@@ -114,13 +120,16 @@ class Channel {
     this.videoButton = iconButton('video', '只听声音', () => { this.audioOnly = !this.audioOnly; this.sync(); });
     this.loginButton = iconButton('user', '', () => (this.login ? this.setLogin(false) : withLogin(() => this.setLogin(true))));
     this.tile = el('article', { className: 'tile' },
-      this.cover, this.screen, this.chat, this.status, this.glow, this.badge,
+      this.cover, this.screen, this.feed, this.status, this.glow, this.badge,
       el('div', { className: 'caption' },
         this.tileName, this.tileTitle, this.online,
         el('div', { className: 'tools' },
           this.loginButton,
           this.videoButton,
-          iconButton('browser', '在浏览器打开', () => api('POST', `/api/rooms/${this.id}/open`).catch((e) => toast(e.message))),
+          iconButton('browser', '在浏览器打开', () => {
+            if (native) api('POST', `/api/rooms/${this.id}/open`).catch((e) => toast(e.message));
+            else window.open(`https://live.bilibili.com/${this.id}`, '_blank', 'noopener');
+          }),
           iconButton('focus', '放大', () => focus(this)),
           iconButton('close', '关闭', () => closeRoom(this)))));
     this.tile.addEventListener('pointerdown', (event) => { select(this); press(this, event); });
@@ -335,12 +344,60 @@ class Channel {
     while (this.chat.childElementCount > CHAT_LINES) this.chat.firstElementChild.remove();
   }
 
+  superChat({ id, name, price, text, color, duration, endTime }) {
+    if (!state.danmu || !text) return;
+    const key = id || Symbol();
+    if (this.scMap.has(key)) return;
+    const ms = duration > 0 ? duration * 1000 : (endTime ? endTime - Date.now() : 60000);
+    if (ms <= 0) return;
+
+    const head = el('div', { className: 'sc-head' });
+    if (name) head.append(el('strong', { textContent: name }));
+    if (price) head.append(el('span', { className: 'sc-price', textContent: `¥${price}` }));
+    const card = el('div', { className: 'sc' },
+      head,
+      el('p', { className: 'sc-text', textContent: text }),
+      el('div', { className: 'sc-bar' }));
+    if (color) card.style.setProperty('--sc', color);
+    card.style.setProperty('--sc-ms', `${ms}ms`);
+
+    const timer = setTimeout(() => this.removeSuperChat(key), ms);
+    this.scMap.set(key, { node: card, timer });
+    this.superchats.append(card);
+    while (this.scMap.size > MAX_SC) {
+      const oldest = this.scMap.keys().next().value;
+      this.removeSuperChat(oldest, true);
+    }
+  }
+
+  removeSuperChat(key, immediate = false) {
+    const entry = this.scMap.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.scMap.delete(key);
+    if (immediate) {
+      entry.node.remove();
+      return;
+    }
+    entry.node.classList.add('leaving');
+    setTimeout(() => entry.node.remove(), 220);
+  }
+
+  deleteSuperChats(ids) {
+    for (const id of ids ?? []) this.removeSuperChat(id);
+  }
+
+  clearSuperChats() {
+    for (const key of [...this.scMap.keys()]) this.removeSuperChat(key, true);
+  }
+
   // ---- Leaving ----
 
   close() {
     clearTimeout(this.retry);
     clearTimeout(this.unsolo);
     clearTimeout(this.unflash);
+    this.clearSuperChats();
     discard(this.next);
     this.drop();
     this.strip.close();
@@ -410,8 +467,10 @@ function arrange() {
 
 function select(channel) {
   selected?.row.classList.remove('selected');
+  selected?.tile.classList.remove('selected');
   selected = channel;
   selected?.row.classList.add('selected');
+  selected?.tile.classList.add('selected');
 }
 
 // focus makes a channel the only large one, or all equal if it already was.
@@ -655,6 +714,7 @@ const wakeUp = () => {
 };
 addEventListener('mousemove', wakeUp);
 addEventListener('mousedown', wakeUp);
+addEventListener('pointerdown', wakeUp);
 
 // ---- Master section ----
 
@@ -833,12 +893,14 @@ $('#show-video').onclick = toggle('video', () => {
     channel.sync();
   }
 });
-$('#show-danmu').onclick = toggle('danmu', () => watchDanmu());
+$('#show-danmu').onclick = toggle('danmu', () => {
+  if (!state.danmu) for (const channel of channels.values()) channel.clearSuperChats();
+  watchDanmu();
+});
 $('#show-mixer').onclick = toggle('mixer', layout);
 $('#show-rooms').onclick = toggle('sidebar', layout);
 applyToggles();
 
-const native = window.webkit?.messageHandlers?.window;
 $('#topbar').addEventListener('mousedown', (event) => {
   if (event.button === 0 && !event.target.closest('button')) native?.postMessage(event.detail === 2 ? 'zoom' : 'drag');
 });
@@ -898,13 +960,16 @@ function watchDanmu() {
 }
 
 function listen() {
-  events = new WebSocket(`ws://${location.host}/ws/events`);
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  events = new WebSocket(`${wsProto}//${location.host}/ws/events`);
   events.onopen = () => { watched = ''; watchDanmu(); };
   events.onclose = () => setTimeout(listen, 1000);
   events.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     const channel = channels.get(message.room);
     if (message.type === 'danmu') channel?.say(message);
+    else if (message.type === 'sc') channel?.superChat(message);
+    else if (message.type === 'sc_delete') channel?.deleteSuperChats(message.ids);
     else if (message.type === 'online') { if (channel) channel.online.textContent = `${message.count} 人在看`; }
     else {
       problem = message.error;
@@ -1002,5 +1067,7 @@ syncLoop();
 // Outside the app window a browser only allows sound after a click.
 resume();
 addEventListener('pointerdown', resume, true);
+addEventListener('touchend', resume, true);
+addEventListener('click', resume, true);
 
 window.hub = { channels, state }; // for the web inspector

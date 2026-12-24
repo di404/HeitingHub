@@ -88,6 +88,24 @@ func TestParseCommandMalformedDanmu(t *testing.T) {
 	}
 }
 
+func TestParseCommandSuperChat(t *testing.T) {
+	raw := `{"cmd":"SUPER_CHAT_MESSAGE","data":{"id":21212241,"uid":456742374,"price":100,"background_bottom_color":"#E2B52B","time":98,"end_time":1798122187,"message":"点歌 远航星的告别","user_info":{"uname":"飞行雪绒小姐"}}}`
+	event, ok := parseCommand([]byte(raw)).(EventSuperChat)
+	if !ok {
+		t.Fatalf("not a superchat: %#v", parseCommand([]byte(raw)))
+	}
+	sc := event.SuperChat
+	if sc.ID != 21212241 || sc.Name != "飞行雪绒小姐" || sc.Price != 100 || sc.Message != "点歌 远航星的告别" || sc.Color != "#E2B52B" || sc.Duration != 98 || sc.EndTime.Unix() != 1798122187 {
+		t.Fatalf("got %+v", sc)
+	}
+
+	del := `{"cmd":"SUPER_CHAT_MESSAGE_DELETE","data":{"ids":[21212241,99]}}`
+	delEvent, ok := parseCommand([]byte(del)).(EventSuperChatDelete)
+	if !ok || !slices.Equal(delEvent.IDs, []uint64{21212241, 99}) {
+		t.Fatalf("got %#v", parseCommand([]byte(del)))
+	}
+}
+
 func TestParseRoomID(t *testing.T) {
 	cases := map[string]uint64{
 		"7777":                                  7777,

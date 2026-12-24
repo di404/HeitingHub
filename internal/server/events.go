@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
@@ -42,6 +43,43 @@ type onlineMessage struct {
 	Type  string `json:"type"`
 	Room  uint64 `json:"room"`
 	Count uint64 `json:"count"`
+}
+
+type superChatMessage struct {
+	Type     string `json:"type"`
+	Room     uint64 `json:"room"`
+	ID       uint64 `json:"id"`
+	Name     string `json:"name,omitempty"`
+	Price    int    `json:"price"`
+	Text     string `json:"text"`
+	Color    string `json:"color,omitempty"`
+	Duration int    `json:"duration"`
+	EndTime  int64  `json:"endTime,omitempty"`
+}
+
+type superChatDeleteMessage struct {
+	Type string   `json:"type"`
+	Room uint64   `json:"room"`
+	IDs  []uint64 `json:"ids"`
+}
+
+func makeSuperChatMessage(room uint64, sc *bili.SuperChat, member bool) superChatMessage {
+	msg := superChatMessage{
+		Type:     "sc",
+		Room:     room,
+		ID:       sc.ID,
+		Price:    sc.Price,
+		Text:     sc.Message,
+		Color:    sc.Color,
+		Duration: sc.Duration,
+	}
+	if sc.Name != "" && (member || !strings.HasSuffix(sc.Name, "***")) {
+		msg.Name = sc.Name
+	}
+	if !sc.EndTime.IsZero() {
+		msg.EndTime = sc.EndTime.UnixMilli()
+	}
+	return msg
 }
 
 // events pushes the room list and danmaku. The page answers with the rooms
@@ -119,6 +157,7 @@ func (s *Server) relayDanmu(ctx context.Context, request danmuRequest, delay tim
 		return
 	}
 	id, client := request.Room, s.identities.client(request.Login)
+	go s.fetchSuperChats(ctx, id, client, out)
 	session := client.OpenSession(id)
 	defer session.Close()
 	for {
@@ -141,6 +180,10 @@ func (s *Server) relayDanmu(ctx context.Context, request danmuRequest, delay tim
 				line.Name = d.Name
 			}
 			message = line
+		case bili.EventSuperChat:
+			message = makeSuperChatMessage(id, e.SuperChat, client.Member())
+		case bili.EventSuperChatDelete:
+			message = superChatDeleteMessage{Type: "sc_delete", Room: id, IDs: e.IDs}
 		case bili.EventOnline:
 			message = onlineMessage{"online", id, e.Count}
 		case bili.EventLive, bili.EventPreparing, bili.EventTitle:
@@ -154,6 +197,27 @@ func (s *Server) relayDanmu(ctx context.Context, request danmuRequest, delay tim
 		}
 		select {
 		case out <- message:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (s *Server) fetchSuperChats(ctx context.Context, room uint64, client *bili.Client, out chan<- any) {
+	list, err := client.GetSuperChats(ctx, room)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("fetch superchats", "room", room, "err", err)
+		}
+		return
+	}
+	now := time.Now()
+	for _, sc := range list {
+		if !sc.EndTime.IsZero() && !sc.EndTime.After(now) {
+			continue
+		}
+		select {
+		case out <- makeSuperChatMessage(room, sc, client.Member()):
 		case <-ctx.Done():
 			return
 		}

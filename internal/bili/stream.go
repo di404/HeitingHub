@@ -40,12 +40,14 @@ const (
 
 // Events emitted by a Session.
 type (
-	EventConnected    struct{}
-	EventDisconnected struct{ Err error }
-	EventDanmu        struct{ Danmu *Danmu }
-	EventLive         struct{}
-	EventPreparing    struct{}
-	EventTitle        struct{ Title string }
+	EventConnected       struct{}
+	EventDisconnected    struct{ Err error }
+	EventDanmu           struct{ Danmu *Danmu }
+	EventSuperChat       struct{ SuperChat *SuperChat }
+	EventSuperChatDelete struct{ IDs []uint64 }
+	EventLive            struct{}
+	EventPreparing       struct{}
+	EventTitle           struct{ Title string }
 	// EventOnline carries the number of viewers currently in the room.
 	EventOnline struct{ Count uint64 }
 )
@@ -333,6 +335,17 @@ func parseCommand(body []byte) any {
 	case "DANMU_MSG":
 		if danmu := parseDanmu(msg.Info); danmu != nil {
 			return EventDanmu{Danmu: danmu}
+		}
+	case "SUPER_CHAT_MESSAGE", "SUPER_CHAT_MESSAGE_JPN":
+		if sc := parseSuperChat(msg.Data); sc != nil {
+			return EventSuperChat{SuperChat: sc}
+		}
+	case "SUPER_CHAT_MESSAGE_DELETE":
+		var data struct {
+			IDs []uint64 `json:"ids"`
+		}
+		if json.Unmarshal(msg.Data, &data) == nil && len(data.IDs) > 0 {
+			return EventSuperChatDelete{IDs: data.IDs}
 		}
 	case "LIVE":
 		return EventLive{}
