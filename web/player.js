@@ -33,7 +33,8 @@ export class Player {
     if (!audioOnly) this.picture = new Picture((error) => this.fail(error), visible);
 
     const query = new URLSearchParams({ room, audio: audioOnly ? 1 : 0, login: login ? 1 : 0 });
-    this.socket = new WebSocket(`ws://${location.host}/ws/stream?${query}`);
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    this.socket = new WebSocket(`${wsProto}//${location.host}/ws/stream?${query}`);
     this.socket.binaryType = 'arraybuffer';
     this.socket.onmessage = ({ data }) => this.receive(data);
     this.socket.onclose = ({ reason }) => {
@@ -319,7 +320,8 @@ class MediaSurface {
     this.onError = () => { if (!this.closed) this.fail(this.video.error); };
     this.video.addEventListener('error', this.onError);
 
-    this.media = new MediaSource();
+    const MediaSourceClass = window.MediaSource || window.ManagedMediaSource;
+    this.media = new MediaSourceClass();
     this.onSourceOpen = () => {
       this.revokeURL();
       this.pump();

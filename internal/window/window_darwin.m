@@ -53,6 +53,11 @@
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 
+- (void)showSettings:(id)sender {
+    [self.window makeKeyAndOrderFront:nil];
+    [self.web evaluateJavaScript:@"window.__hubShowSettings?.()" completionHandler:nil];
+}
+
 - (void)syncVisibility {
     BOOL visible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0
         && !self.window.miniaturized
@@ -117,6 +122,9 @@ static void buildMenu(void) {
     NSMenu *bar = [NSMenu new];
     NSMenu *app = submenu(bar, @"黑听 Hub").submenu;
     [app addItemWithTitle:@"关于黑听 Hub" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+    NSMenuItem *settings = [app addItemWithTitle:@"设置…" action:@selector(showSettings:) keyEquivalent:@","];
+    settings.target = NSApp.delegate;
     [app addItem:NSMenuItem.separatorItem];
     [app addItemWithTitle:@"隐藏黑听 Hub" action:@selector(hide:) keyEquivalent:@"h"];
     [app addItemWithTitle:@"退出黑听 Hub" action:@selector(terminate:) keyEquivalent:@"q"];

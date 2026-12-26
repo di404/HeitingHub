@@ -7,12 +7,17 @@ const native = window.webkit?.messageHandlers?.window;
 if (!native) document.body.classList.add('web');
 const FULL = 100;        // plays a room exactly as loud as it is sent
 const MAX_VOLUME = 150;  // for rooms that are too quiet
-const DOUBLE_CLICK = 500; // milliseconds
+const MUTE_CLICK_DELAY = 200; // Wait for a second press only when double-click zoom is enabled.
+const SOLO_DOUBLE_CLICK = 500; // milliseconds
 const UNSOLO_DELAY = 280;
 const CHAT_LINES = 5;
-const MAX_SC = 3;
+const SC_MIN_DURATION = 10000;
+const SC_AUTO_HIDE = 14000;
+const SC_COMPACT_HIDE = 10000;
 
 const ICONS = {
+  speakerOff: '<path d="M2 2l12 12M8.5 5.5V2L6.7 3.5M4.7 5H1.5v6h3l4 3V8.8M11.5 5.5a4 4 0 0 1 .7 4.1"/>',
+  headphones: '<path d="M2 10V8a6 6 0 0 1 12 0v2"/><rect x="2" y="8.5" width="3.5" height="5.5" rx="1.3"/><rect x="10.5" y="8.5" width="3.5" height="5.5" rx="1.3"/>',
   video: '<path d="M2 4.5h8v7H2zM10 7l4-2v6l-4-2"/>',
   focus: '<path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>',
   browser: '<path d="M6.5 3H3v10h10V9.5M9 3h4v4M13 3 7.5 8.5"/>',
@@ -21,8 +26,12 @@ const ICONS = {
   trash: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.5 8.5h6l.5-8.5"/>',
   check: '<path d="m3.5 8.5 3 3 6-7"/>',
 };
-const icon = (name) => {
+const icon = (name, label) => {
   const holder = el('span', { className: 'icon' });
+  if (label) {
+    holder.setAttribute('role', 'img');
+    holder.setAttribute('aria-label', label);
+  }
   holder.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[name]}</svg>`;
   return holder;
 };
@@ -52,6 +61,7 @@ function toast(text) {
 
 const saved = await api('GET', '/api/state').catch(() => ({}));
 const state = {
+  preferences: saved.preferences ?? {},
   volumes: saved.volumes ?? {}, // room id -> volume, for rooms moved off the default
   logins: saved.logins ?? {},   // room id -> true, for rooms watched with the login
   output: { volume: FULL, muted: false, ...saved.output },
@@ -71,6 +81,51 @@ function save() {
   }, 400);
 }
 
+// ---- Preferences ----
+
+const settings = $('#settings');
+const switches = settings.querySelectorAll('[role="switch"]');
+const glowStrength = settings.querySelector('[name="glowStrength"]');
+const preferences = state.preferences;
+for (const input of switches) {
+  preferences[input.name] ??= input.defaultChecked;
+  input.checked = preferences[input.name];
+}
+
+glowStrength.value = preferences.glowStrength ?? glowStrength.defaultValue;
+applyGlowStrength();
+
+window.__hubShowSettings = () => settings.showModal();
+$('#show-settings').onclick = window.__hubShowSettings;
+settings.oninput = updatePreferences;
+settings.querySelector('.reset').onclick = () => {
+  settings.querySelector('form').reset();
+  updatePreferences();
+};
+
+function applyGlowStrength() {
+  const strength = glowStrength.valueAsNumber;
+  preferences.glowStrength = strength;
+  glowStrength.disabled = !preferences.soundGlow;
+  $('#glow-value').textContent = strength + '%';
+  $('#stage').style.setProperty('--glow-width', Math.max(2, Math.round(strength / 50)) + 'px');
+}
+
+function updatePreferences() {
+  for (const input of switches) preferences[input.name] = input.checked;
+  applyGlowStrength();
+  for (const channel of channels.values()) {
+    channel.updateSoundIcons();
+    if (!preferences.soundGlow) {
+      channel.glowOpacity = '0.00';
+      channel.glow.style.opacity = '0';
+    }
+    if (!preferences.expandSuperChat && channel.scOpen && !channel.scManual) channel.collapseSuperChat();
+  }
+  syncLoop();
+  save();
+}
+
 // ---- Channels ----
 
 const channels = new Map(); // room id -> Channel, in the order they were opened
@@ -84,6 +139,7 @@ let halfRate = false;
 let rooms = [];
 let order = [];          // open channels as they are placed on the stage
 let small = new Set();   // those beside the large ones; empty while all are equal
+let group = new Set();   // large ones that a single one took the place of, to bring back together
 let selected = null;
 let drag = null;         // the tile being pressed or dragged
 
@@ -92,13 +148,18 @@ class Channel {
   constructor(room) {
     this.id = room.id;
     this.volume = state.volumes[room.id] ?? FULL;
-    this.muted = false;
+    this.muted = preferences.muteOnOpen;
     this.solo = false;
     this.audioOnly = !state.video;
     this.login = Boolean(state.logins[room.id]);
     this.strip = new Strip();
     this.lines = [];
+    this.chatLimit = CHAT_LINES;
     this.scMap = new Map();
+    this.scOpen = null;
+    this.scManual = false;
+    this.scHover = false;
+    this.scCollapseTimer = 0;
     this.glowOpacity = '0.00';
     this.buildTile();
     this.buildStrip();
@@ -108,19 +169,37 @@ class Channel {
   buildTile() {
     this.cover = el('div', { className: 'cover' });
     this.screen = el('div', { className: 'screen' });
-    this.superchats = el('div', { className: 'superchats' });
+    this.scPills = el('div', { className: 'sc-pills' });
+    this.scPills.addEventListener('wheel', (event) => {
+      if (this.scPills.scrollWidth <= this.scPills.clientWidth) return;
+      event.preventDefault();
+      event.stopPropagation();
+      this.scPills.scrollLeft += Math.abs(event.deltaY) > Math.abs(event.deltaX) ? event.deltaY : event.deltaX;
+    }, { passive: false });
+    this.scPanel = el('div', { className: 'sc-panel' });
+    this.scPanel.addEventListener('pointerenter', () => {
+      this.scHover = true;
+      clearTimeout(this.scCollapseTimer);
+    });
+    this.scPanel.addEventListener('pointerleave', () => {
+      this.scHover = false;
+      if (this.scOpen && !this.scManual && !this.audioOnly) this.scheduleCollapse(4000);
+    });
+    this.scDock = el('div', { className: 'sc-dock' }, this.scPills, this.scPanel);
     this.chat = el('div', { className: 'chat' });
-    this.feed = el('div', { className: 'feed' }, this.superchats, this.chat);
     this.glow = el('div', { className: 'glow' });
     this.status = el('div', { className: 'status' });
     this.badge = el('div', { className: 'badge' });
+    this.muteIcon = icon('speakerOff', '静音');
+    this.soloIcon = icon('headphones', '独听');
     this.tileName = el('strong');
     this.tileTitle = el('span', { className: 'title' });
     this.online = el('span', { className: 'online' });
     this.videoButton = iconButton('video', '只听声音', () => { this.audioOnly = !this.audioOnly; this.sync(); });
     this.loginButton = iconButton('user', '', () => (this.login ? this.setLogin(false) : withLogin(() => this.setLogin(true))));
     this.tile = el('article', { className: 'tile' },
-      this.cover, this.screen, this.feed, this.status, this.glow, this.badge,
+      this.cover, this.screen, this.scDock, this.chat, this.status, this.glow, this.badge,
+      el('div', { className: 'sound-icons' }, this.muteIcon, this.soloIcon),
       el('div', { className: 'caption' },
         this.tileName, this.tileTitle, this.online,
         el('div', { className: 'tools' },
@@ -133,11 +212,22 @@ class Channel {
           iconButton('focus', '放大', () => focus(this)),
           iconButton('close', '关闭', () => closeRoom(this)))));
     this.tile.addEventListener('pointerdown', (event) => { select(this); press(this, event); });
-    this.tile.addEventListener('pointermove', (event) => { if (drag?.channel === this) moveDrag(event); });
-    this.tile.addEventListener('pointerup', () => { if (drag?.channel === this) endDrag(true); });
-    this.tile.addEventListener('lostpointercapture', () => { if (drag?.channel === this) endDrag(false); });
-    this.tile.addEventListener('dblclick', (event) => { if (!event.target.closest('button') && !this.dragged) focus(this); });
+    const ownsPress = (event) => drag?.channel === this && drag.pointerId === event.pointerId;
+    this.tile.addEventListener('pointermove', (event) => { if (ownsPress(event)) moveDrag(event); });
+    this.tile.addEventListener('pointerup', (event) => {
+      if (!ownsPress(event)) return;
+      const { moved, from, button, secondary, secondClick } = drag;
+      endDrag(true);
+      if (moved || event.button !== button || distanceFrom(from, event) >= DRAG_START) return;
+      if (secondary) this.toggleSolo();
+      else if (preferences.clickMute) this.clickPicture(secondClick, from);
+    });
+    this.tile.addEventListener('lostpointercapture', (event) => { if (ownsPress(event)) endDrag(false); });
+    this.tile.addEventListener('dblclick', (event) => {
+      if (!preferences.clickMute && preferences.doubleClickFocus && !event.target.closest('button, .sc-dock') && !this.dragged) focus(this);
+    });
     this.tile.addEventListener('wheel', (event) => {
+      if (!preferences.wheelVolume) return;
       event.preventDefault();
       const steps = wheelStep(event);
       if (steps) this.setVolume(this.volume + steps * 2);
@@ -189,24 +279,41 @@ class Channel {
     save();
   }
 
+  clickPicture(secondClick, from) {
+    if (!preferences.doubleClickFocus || order.length === 1) return this.toggleMute();
+    if (secondClick) return focus(this);
+    this.pendingClick = {
+      from,
+      timer: setTimeout(() => {
+        this.pendingClick = null;
+        this.toggleMute();
+      }, MUTE_CLICK_DELAY),
+    };
+  }
+
   toggleMute() {
     this.muted = !this.muted;
     this.tune();
-    this.flash();
+    if (this.muted) this.hideFlash();
+    else this.flash();
   }
 
   toggleSolo() {
     this.solo = !this.solo;
     tuneAll();
-    this.flash();
+    this.hideFlash();
+  }
+
+  hideFlash() {
+    clearTimeout(this.unflash);
+    this.badge.classList.remove('shown');
   }
 
   // flash shows the sound settings on the picture for a moment while the mixer,
   // which would show them, is folded away.
   flash() {
     if (state.mixer) return;
-    const mode = this.solo ? (this.muted ? '独听 · 静音' : '独听') : (this.muted ? '静音' : '音量');
-    this.badge.textContent = `${mode} ${this.volume}`;
+    this.badge.textContent = `音量 ${this.volume}`;
     this.badge.classList.add('shown');
     clearTimeout(this.unflash);
     this.unflash = setTimeout(() => this.badge.classList.remove('shown'), 1200);
@@ -222,12 +329,17 @@ class Channel {
   // click, which leaves only this one. Removal waits a moment for the second
   // click, so that a double click never cuts the room it is meant to keep.
   clickSolo() {
-    const again = performance.now() - this.soloClickedAt < DOUBLE_CLICK;
+    const again = performance.now() - this.soloClickedAt < SOLO_DOUBLE_CLICK;
     this.soloClickedAt = performance.now();
     clearTimeout(this.unsolo);
     if (again) this.soloOnly();
     else if (!this.solo) this.toggleSolo();
     else this.unsolo = setTimeout(() => { if (this.solo) this.toggleSolo(); }, UNSOLO_DELAY);
+  }
+
+  updateSoundIcons() {
+    this.muteIcon.hidden = !this.muted || !preferences.showMuteIcon;
+    this.soloIcon.hidden = !this.solo || !preferences.showSoloIcon;
   }
 
   // tune applies the settings to the sound and to the controls showing them.
@@ -240,6 +352,7 @@ class Channel {
     this.fader.set(this.volume);
     this.readout.textContent = this.volume;
     this.readout.classList.toggle('boosted', this.volume > FULL);
+    this.updateSoundIcons();
     this.muteButton.setAttribute('aria-pressed', this.muted);
     this.soloButton.setAttribute('aria-pressed', this.solo);
     this.soloButton.classList.toggle('shared', solos > 1);
@@ -341,46 +454,98 @@ class Channel {
   paintChat() {
     if (!this.lines.length) return;
     this.chat.append(...this.lines.splice(0));
-    while (this.chat.childElementCount > CHAT_LINES) this.chat.firstElementChild.remove();
+    while (this.chat.childElementCount > this.chatLimit) this.chat.firstElementChild.remove();
   }
 
   superChat({ id, name, price, text, color, duration, endTime }) {
     if (!state.danmu || !text) return;
     const key = id || Symbol();
     if (this.scMap.has(key)) return;
-    const ms = duration > 0 ? duration * 1000 : (endTime ? endTime - Date.now() : 60000);
-    if (ms <= 0) return;
+    const rawMs = duration > 0 ? duration * 1000 : (endTime ? endTime - Date.now() : 60000);
+    if (rawMs <= 0) return;
+    const durationMs = Math.max(SC_MIN_DURATION, rawMs);
 
-    const head = el('div', { className: 'sc-head' });
-    if (name) head.append(el('strong', { textContent: name }));
-    if (price) head.append(el('span', { className: 'sc-price', textContent: `¥${price}` }));
-    const card = el('div', { className: 'sc' },
-      head,
-      el('p', { className: 'sc-text', textContent: text }),
-      el('div', { className: 'sc-bar' }));
-    if (color) card.style.setProperty('--sc', color);
-    card.style.setProperty('--sc-ms', `${ms}ms`);
+    const pill = el('button', {
+      className: 'sc-pill',
+      type: 'button',
+      title: name ? `${name}：${text}` : text,
+      onclick: () => (this.scOpen === key ? this.collapseSuperChat() : this.showSuperChat(key, true)),
+    },
+    price ? el('span', { className: 'sc-price', textContent: `¥${price}` }) : '',
+    name ? el('span', { className: 'sc-name', textContent: name }) : '',
+    el('span', { className: 'sc-bar' }));
+    if (color) pill.style.setProperty('--sc', color);
+    pill.style.setProperty('--sc-ms', `${durationMs}ms`);
 
-    const timer = setTimeout(() => this.removeSuperChat(key), ms);
-    this.scMap.set(key, { node: card, timer });
-    this.superchats.append(card);
-    while (this.scMap.size > MAX_SC) {
-      const oldest = this.scMap.keys().next().value;
-      this.removeSuperChat(oldest, true);
+    const expiresAt = Date.now() + durationMs;
+    const timer = setTimeout(() => this.removeSuperChat(key), durationMs);
+    this.scMap.set(key, { key, name, price, text, color, durationMs, expiresAt, pill, timer });
+    this.scPills.prepend(pill);
+
+    if (preferences.expandSuperChat && !this.scHover) {
+      this.showSuperChat(key, false);
     }
   }
 
-  removeSuperChat(key, immediate = false) {
+  showSuperChat(key, manual) {
+    const entry = this.scMap.get(key);
+    if (!entry) return;
+    const remaining = entry.expiresAt - Date.now();
+    if (remaining <= 0) { this.removeSuperChat(key); return; }
+
+    this.setActivePill(key);
+    this.scOpen = key;
+    this.scManual = manual;
+    clearTimeout(this.scCollapseTimer);
+
+    const head = el('div', { className: 'sc-head' });
+    if (entry.name) head.append(el('strong', { textContent: entry.name }));
+    if (entry.price) head.append(el('span', { className: 'sc-price', textContent: `¥${entry.price}` }));
+    const card = el('div', {
+      className: 'sc-card',
+      onclick: () => this.collapseSuperChat(),
+    },
+    head,
+    el('p', { className: 'sc-text', textContent: entry.text }),
+    el('div', { className: 'sc-bar' }));
+    if (entry.color) card.style.setProperty('--sc', entry.color);
+    card.style.setProperty('--sc-ms', `${remaining}ms`);
+    card.style.setProperty('--sc-from', (remaining / entry.durationMs).toFixed(4));
+    this.scPanel.replaceChildren(card);
+
+    if (!manual && (!this.audioOnly || this.tile.classList.contains('small'))) {
+      const wait = (this.tile.classList.contains('compact') || this.tile.classList.contains('small')) ? SC_COMPACT_HIDE : SC_AUTO_HIDE;
+      this.scheduleCollapse(Math.min(wait, remaining));
+    }
+  }
+
+  scheduleCollapse(delay) {
+    clearTimeout(this.scCollapseTimer);
+    this.scCollapseTimer = setTimeout(() => {
+      if (!this.scHover) this.collapseSuperChat();
+    }, delay);
+  }
+
+  collapseSuperChat() {
+    clearTimeout(this.scCollapseTimer);
+    this.setActivePill(null);
+    this.scOpen = null;
+    this.scManual = false;
+    this.scPanel.replaceChildren();
+  }
+
+  setActivePill(key) {
+    if (this.scOpen !== null) this.scMap.get(this.scOpen)?.pill.classList.remove('active');
+    if (key !== null) this.scMap.get(key)?.pill.classList.add('active');
+  }
+
+  removeSuperChat(key) {
     const entry = this.scMap.get(key);
     if (!entry) return;
     clearTimeout(entry.timer);
     this.scMap.delete(key);
-    if (immediate) {
-      entry.node.remove();
-      return;
-    }
-    entry.node.classList.add('leaving');
-    setTimeout(() => entry.node.remove(), 220);
+    entry.pill.remove();
+    if (this.scOpen === key) this.collapseSuperChat();
   }
 
   deleteSuperChats(ids) {
@@ -388,7 +553,15 @@ class Channel {
   }
 
   clearSuperChats() {
-    for (const key of [...this.scMap.keys()]) this.removeSuperChat(key, true);
+    clearTimeout(this.scCollapseTimer);
+    for (const entry of this.scMap.values()) {
+      clearTimeout(entry.timer);
+      entry.pill.remove();
+    }
+    this.scMap.clear();
+    this.scOpen = null;
+    this.scManual = false;
+    this.scPanel.replaceChildren();
   }
 
   // ---- Leaving ----
@@ -397,6 +570,7 @@ class Channel {
     clearTimeout(this.retry);
     clearTimeout(this.unsolo);
     clearTimeout(this.unflash);
+    clearTimeout(this.pendingClick?.timer);
     this.clearSuperChats();
     discard(this.next);
     this.drop();
@@ -450,7 +624,9 @@ function closeRoom(channel) {
   channel.close();
   order = order.filter((other) => other !== channel);
   small.delete(channel);
-  if (small.size === order.length) small.clear();
+  group.delete(channel);
+  if (group.size < 2) group.clear();
+  if (small.size === order.length) enlarge(group);
   if (selected === channel) select(null);
   arrange();
 }
@@ -473,15 +649,34 @@ function select(channel) {
   selected?.tile.classList.add('selected');
 }
 
-// focus makes a channel the only large one, or all equal if it already was.
+// enlarge makes these the large ones, or all equal if there are none.
+function enlarge(large) {
+  large = new Set(large);
+  small = new Set(large.size ? order.filter((channel) => !large.has(channel)) : []);
+  group.clear();
+}
+
+// focus makes a channel the only large one, or undoes that if it already was.
+// Several large ones trade places with a small one as a group, so focusing any
+// of them, or undoing, brings them all back.
 function focus(channel) {
-  const alone = small.size === order.length - 1 && !small.has(channel);
-  small = new Set(alone ? [] : order.filter((other) => other !== channel));
+  const large = order.filter((other) => !small.has(other));
+  const alone = large.length === 1 && large[0] === channel;
+  if (alone || group.has(channel)) {
+    enlarge(group);
+  } else {
+    const replaced = !small.has(channel) ? [] : large.length > 1 ? large : group;
+    const kept = new Set(replaced);
+    enlarge([channel]);
+    group = kept;
+    // At the front they are side by side however many columns the side has.
+    if (large.length > 1) order = [...order.filter((other) => group.has(other)), ...order.filter((other) => !group.has(other))];
+  }
   layout();
 }
 
 function unfocus() {
-  small.clear();
+  enlarge([]);
   layout();
 }
 
@@ -552,9 +747,15 @@ function layout() {
   const { places, split } = arrangement(view);
   for (const [channel, place] of places) {
     channel.tile.classList.toggle('focused', view.small.size > 0 && !view.small.has(channel));
+    channel.tile.classList.toggle('grouped', group.has(channel));
     if (channel === moving?.channel) { setPlace(slot, place); continue; }
     setPlace(channel.tile, place);
-    channel.tile.classList.toggle('small', Math.min(place.width, place.height * RATIO) < 380);
+    const isSmall = Math.min(place.width, place.height * RATIO) < 380;
+    const isCompact = !isSmall && (place.width < 640 || place.height < 360);
+    channel.tile.classList.toggle('small', isSmall);
+    channel.tile.classList.toggle('compact', isCompact);
+    channel.chatLimit = isCompact ? 3 : CHAT_LINES;
+    while (channel.chat.childElementCount > channel.chatLimit) channel.chat.firstElementChild.remove();
   }
   stage.classList.toggle('single', order.length === 1);
   stage.classList.toggle('split', split !== null);
@@ -577,23 +778,37 @@ const EDGE = 0.1;        // share of the stage that starts a side column when th
 const slot = el('div', { className: 'slot' });
 $('#stage').append(slot);
 
+const distanceFrom = (from, event) => Math.hypot(event.clientX - from.x, event.clientY - from.y);
+
 function press(channel, event) {
-  if (event.button !== 0 || event.target.closest('button')) return;
+  if (drag || !event.isPrimary || event.target.closest('button, .sc-dock')) return;
+  const { button, pointerId, clientX: x, clientY: y } = event;
+  const secondary = button === 2 || (button === 0 && event.ctrlKey);
+  if (secondary ? !preferences.rightClickSolo : button !== 0) return;
   channel.dragged = false;
-  if (order.length < 2) return;
-  channel.tile.setPointerCapture(event.pointerId);
-  drag = { channel, from: { x: event.clientX, y: event.clientY }, active: false };
+  const pending = channel.pendingClick;
+  const secondClick = !secondary && pending && distanceFrom(pending.from, event) < DRAG_START;
+  if (pending && !secondary) {
+    clearTimeout(pending.timer);
+    channel.pendingClick = null;
+    if (!secondClick) channel.toggleMute();
+  }
+  channel.tile.setPointerCapture(pointerId);
+  drag = { channel, pointerId, button, secondary, secondClick, from: { x, y }, moved: false, active: false };
 }
 
-function moveDrag({ clientX, clientY }) {
+function moveDrag(event) {
   const { channel, from } = drag;
+  const { clientX, clientY } = event;
   const { tile } = channel;
-  if (!drag.active && Math.hypot(clientX - from.x, clientY - from.y) < DRAG_START) return;
+  if (!drag.moved && distanceFrom(from, event) < DRAG_START) return;
+  drag.moved = channel.dragged = true;
+  if (drag.secondary || order.length < 2) return;
   const stage = $('#stage').getBoundingClientRect();
   drag.x = clientX - stage.left;
   drag.y = clientY - stage.top;
   if (!drag.active) {
-    drag.active = channel.dragged = true;
+    drag.active = true;
     // The tile shrinks around the point it is held by.
     const rect = tile.getBoundingClientRect();
     const width = Math.min(rect.width, DRAG_WIDTH);
@@ -612,7 +827,11 @@ function endDrag(keep) {
   const { channel: { tile }, active, view } = drag;
   drag = null;
   if (!active) return;
-  if (keep) ({ order, small } = view);
+  if (keep) {
+    // Choosing the large ones by hand replaces the group; reordering does not.
+    if (order.some((channel) => small.has(channel) !== view.small.has(channel))) group.clear();
+    ({ order, small } = view);
+  }
   // Swap the transform for the same position, so the tile glides from there.
   const stage = $('#stage').getBoundingClientRect();
   const rect = tile.getBoundingClientRect();
@@ -741,6 +960,7 @@ function tuneMaster() {
   masterReadout.textContent = volume;
   masterMute.setAttribute('aria-pressed', muted);
   $('#show-mixer').classList.toggle('muted', muted);
+  $('#show-mixer').style.setProperty('--level', `${volume / FULL * 100}%`);
 }
 tuneMaster();
 
@@ -898,6 +1118,26 @@ $('#show-danmu').onclick = toggle('danmu', () => {
   watchDanmu();
 });
 $('#show-mixer').onclick = toggle('mixer', layout);
+// The button also works the total volume, so that the mixer can stay folded.
+// It fills up to the volume for a moment, and otherwise looks like the others.
+let settleOutput;
+function showOutput() {
+  $('#show-mixer').classList.add('adjusting');
+  clearTimeout(settleOutput);
+  settleOutput = setTimeout(() => $('#show-mixer').classList.remove('adjusting'), 1200);
+}
+$('#show-mixer').addEventListener('wheel', (event) => {
+  event.preventDefault();
+  const steps = wheelStep(event);
+  if (!steps) return;
+  masterFader.nudge(steps);
+  showOutput();
+}, { passive: false });
+$('#show-mixer').addEventListener('contextmenu', () => {
+  if (!preferences.rightClickMute) return;
+  masterMute.click();
+  showOutput();
+});
 $('#show-rooms').onclick = toggle('sidebar', layout);
 applyToggles();
 
@@ -1007,8 +1247,10 @@ function setVisible(visible) {
 window.__hubSetVisible = setVisible;
 document.addEventListener('visibilitychange', () => setVisible(!document.hidden));
 
+const showSoundGlow = () => preferences.soundGlow && channels.size > 1;
+
 function syncLoop() {
-  const shouldRun = pageVisible && channels.size > 0 && (state.mixer || channels.size > 1 || state.danmu);
+  const shouldRun = pageVisible && channels.size > 0 && (state.mixer || showSoundGlow() || state.danmu);
   if (shouldRun && !rafId) {
     lastFrame = performance.now();
     lastPaint = 0;
@@ -1041,7 +1283,7 @@ function paint(time) {
   lastPaint = time;
 
   const showMeters = state.mixer;
-  const showGlow = channels.size > 1;
+  const showGlow = showSoundGlow();
   const paintChat = time - lastChat >= CHAT_INTERVAL;
   if (paintChat) lastChat = time;
 
@@ -1051,7 +1293,7 @@ function paint(time) {
       if (showMeters) drawMeter(channel.canvas, channel.strip.meter, channel.audible);
       if (showGlow) {
         const glow = channel.audible ? Math.max(0, level - 0.30) / 0.70 : 0;
-        const opacity = glow.toFixed(2);
+        const opacity = Math.min(1, glow * preferences.glowStrength / 100).toFixed(2);
         if (channel.glowOpacity !== opacity) {
           channel.glowOpacity = opacity;
           channel.glow.style.opacity = opacity;

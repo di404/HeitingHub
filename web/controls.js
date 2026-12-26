@@ -23,6 +23,7 @@ function control(node, { label, min, max, step, reset, track, position, render, 
     render(value);
     if (notify) change(value);
   };
+  const nudge = (steps) => set(value + steps * step);
   node.tabIndex = 0;
   node.setAttribute('role', 'slider');
   node.setAttribute('aria-label', label);
@@ -47,16 +48,16 @@ function control(node, { label, min, max, step, reset, track, position, render, 
   node.addEventListener('wheel', (event) => {
     event.preventDefault();
     event.stopPropagation();
-    set(value + wheelStep(event) * step);
+    nudge(wheelStep(event));
   }, { passive: false });
   node.addEventListener('keydown', (event) => {
     const direction = { ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[event.key];
     if (!direction) return;
     event.preventDefault();
     event.stopPropagation();
-    set(value + direction * step);
+    nudge(direction);
   });
-  return { node, set: (next) => set(next, false) };
+  return { node, set: (next) => set(next, false), nudge };
 }
 
 // wheelStep counts whole steps, gathering a trackpad's many small deltas.

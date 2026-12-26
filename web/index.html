@@ -2,7 +2,14 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0e0e10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="黑听 Hub">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>黑听 Hub</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -30,8 +37,38 @@
       <h2 id="offline-title">未开播</h2>
       <div id="offline-rooms"></div>
     </div>
+    <button id="show-settings" class="toggle" aria-haspopup="dialog">设置</button>
   </aside>
 </div>
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog">
+    <header>
+      <h1 id="settings-title">设置</h1>
+      <button class="toggle reset" type="button">恢复默认</button>
+      <button class="done" autofocus>完成</button>
+    </header>
+    <fieldset>
+      <legend>声音</legend>
+      <label>打开房间时静音<input type="checkbox" role="switch" name="muteOnOpen"></label>
+      <label>单击画面切换静音<input type="checkbox" role="switch" name="clickMute" checked></label>
+      <label>右键点击画面切换独听<input type="checkbox" role="switch" name="rightClickSolo" checked></label>
+      <label>在画面上滚动调节音量<input type="checkbox" role="switch" name="wheelVolume" checked></label>
+      <label>右键点击调音台按钮切换总静音<input type="checkbox" role="switch" name="rightClickMute" checked></label>
+    </fieldset>
+    <fieldset>
+      <legend>画面与弹幕</legend>
+      <label>双击画面切换放大<input type="checkbox" role="switch" name="doubleClickFocus" checked></label>
+      <label>常驻显示静音图标<input type="checkbox" role="switch" name="showMuteIcon" checked></label>
+      <label>常驻显示独听图标<input type="checkbox" role="switch" name="showSoloIcon" checked></label>
+      <label>用绿框标出正在发声的房间<input type="checkbox" role="switch" name="soundGlow" checked></label>
+      <label class="glow-strength">绿框强度
+        <input type="range" name="glowStrength" min="10" max="200" step="5" value="100">
+        <output id="glow-value"></output>
+      </label>
+      <label>自动展开醒目留言<input type="checkbox" role="switch" name="expandSuperChat" checked></label>
+    </fieldset>
+  </form>
+</dialog>
 <dialog id="login">
   <img id="login-code" alt="登录二维码">
   <p id="login-status"></p>

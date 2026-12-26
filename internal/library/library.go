@@ -4,6 +4,7 @@ package library
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -159,6 +160,27 @@ func (l *Library) SaveState(data []byte) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return writeFile(filepath.Join(l.own, "state.json"), data)
+}
+
+// Dir returns HeitingHub's own configuration directory.
+func (l *Library) Dir() string { return l.own }
+
+// ServerToken returns the persistent access token for serve mode, creating one
+// on first use so browsers and PWAs stay signed in across restarts.
+func (l *Library) ServerToken() (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	path := filepath.Join(l.own, "server-token")
+	if data, err := os.ReadFile(path); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return token, nil
+		}
+	}
+	token := rand.Text()
+	if err := writeFile(path, []byte(token+"\n")); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 func writeFile(path string, data []byte) error {

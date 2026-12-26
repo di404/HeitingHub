@@ -6,9 +6,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -38,34 +41,91 @@ const (
 	quality = 10000
 )
 
-// Server answers the web view.
-type Server struct {
-	lib        *library.Library
-	identities *identities
-	puller     *stream.Puller
-	rooms      *roomWatcher
-	token      string
-	listener   net.Listener
-	resolves   chan struct{}
+// Options configures how the server listens and authenticates clients.
+type Options struct {
+	Addr      string
+	Token     string
+	Remote    bool
+	TLS       bool
+	CertFile  string
+	KeyFile   string
+	SetupAddr string
 }
 
-// Start listens on a random loopback port.
+// Server answers the web view or remote browsers.
+type Server struct {
+	lib           *library.Library
+	identities    *identities
+	puller        *stream.Puller
+	rooms         *roomWatcher
+	token         string
+	remote        bool
+	tlsEnabled    bool
+	listener      net.Listener
+	setupListener net.Listener
+	resolves      chan struct{}
+}
+
+// Start listens on a random loopback port for the native desktop window.
 func Start(lib *library.Library, page fs.FS) (*Server, error) {
+	return StartWithOptions(lib, page, Options{Addr: "127.0.0.1:0"})
+}
+
+// StartWithOptions starts the server with the given options.
+func StartWithOptions(lib *library.Library, page fs.FS, opts Options) (*Server, error) {
 	userAgent, err := lib.UserAgent()
 	if err != nil {
 		return nil, err
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	addr := opts.Addr
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	rawListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+
+	listener := rawListener
+	var caDER []byte
+	if opts.TLS {
+		var tlsCfg *tls.Config
+		if opts.CertFile != "" || opts.KeyFile != "" {
+			cert, err := tls.LoadX509KeyPair(opts.CertFile, opts.KeyFile)
+			if err != nil {
+				rawListener.Close()
+				return nil, fmt.Errorf("加载 TLS 证书失败: %w", err)
+			}
+			tlsCfg = &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			}
+		} else {
+			local, err := prepareLocalTLS(lib.Dir(), LANIPs())
+			if err != nil {
+				rawListener.Close()
+				return nil, fmt.Errorf("准备本地 HTTPS 证书失败: %w", err)
+			}
+			tlsCfg = local.config
+			caDER = local.caDER
+		}
+		listener = tls.NewListener(rawListener, tlsCfg)
+	}
+
+	token := opts.Token
+	if token == "" {
+		token = rand.Text()
+	}
+
 	identities := newIdentities(lib, userAgent)
 	s := &Server{
 		lib:        lib,
 		identities: identities,
 		puller:     stream.NewPuller(identities.guest.UserAgent(), bili.Referer),
 		rooms:      newRoomWatcher(lib, identities.guest),
-		token:      rand.Text(),
+		token:      token,
+		remote:     opts.Remote,
+		tlsEnabled: opts.TLS,
 		listener:   listener,
 		resolves:   make(chan struct{}, maxResolving),
 	}
@@ -88,12 +148,74 @@ func Start(lib *library.Library, page fs.FS) (*Server, error) {
 			slog.Error("server stopped", "err", err)
 		}
 	}()
+
+	if opts.Remote && opts.TLS && len(caDER) > 0 && opts.SetupAddr != "" {
+		setupListener, err := net.Listen("tcp", opts.SetupAddr)
+		if err != nil {
+			slog.Warn("setup guide server failed to listen", "addr", opts.SetupAddr, "err", err)
+		} else {
+			s.setupListener = setupListener
+			go s.serveCertSetup(setupListener, caDER)
+		}
+	}
+
 	return s, nil
 }
 
 // URL opens the page and carries the token that admits this window.
 func (s *Server) URL() string {
-	return "http://" + s.listener.Addr().String() + "/?token=" + s.token
+	scheme := "http"
+	if s.tlsEnabled {
+		scheme = "https"
+	}
+	return scheme + "://" + s.listener.Addr().String() + "/?token=" + s.token
+}
+
+// Token returns the access token required by this server.
+func (s *Server) Token() string { return s.token }
+
+// Port returns the main listening TCP port.
+func (s *Server) Port() int {
+	if addr, ok := s.listener.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
+}
+
+// SetupPort returns the HTTP certificate setup port, or 0 if disabled.
+func (s *Server) SetupPort() int {
+	if s.setupListener == nil {
+		return 0
+	}
+	if addr, ok := s.setupListener.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
+}
+
+func (s *Server) setAuthCookie(w http.ResponseWriter) {
+	cookie := &http.Cookie{
+		Name:     tokenCookie,
+		Value:    s.token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	}
+	if s.remote {
+		cookie.SameSite = http.SameSiteLaxMode
+		cookie.Secure = s.tlsEnabled
+		cookie.MaxAge = 30 * 24 * 3600
+	}
+	http.SetCookie(w, cookie)
+}
+
+func isPublicAsset(path string) bool {
+	switch path {
+	case "/manifest.webmanifest", "/apple-touch-icon.png", "/icon-192.png", "/icon-512.png":
+		return true
+	default:
+		return false
+	}
 }
 
 // authorize keeps other local programs and web pages out: the server can edit
@@ -104,18 +226,137 @@ func (s *Server) authorize(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && valid(r.URL.Query().Get("token")) {
-			http.SetCookie(w, &http.Cookie{Name: tokenCookie, Value: s.token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			s.setAuthCookie(w)
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
+		if s.remote {
+			if r.Method == http.MethodPost && r.URL.Path == "/auth" {
+				if valid(r.FormValue("token")) {
+					s.setAuthCookie(w)
+					http.Redirect(w, r, "/", http.StatusSeeOther)
+					return
+				}
+				s.writeLoginPage(w, "口令不正确，请重试")
+				return
+			}
+			if r.Method == http.MethodGet && isPublicAsset(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		cookie, err := r.Cookie(tokenCookie)
-		if err != nil || !valid(cookie.Value) || r.Host != s.listener.Addr().String() {
+		hostOK := s.remote || r.Host == s.listener.Addr().String()
+		if err != nil || !valid(cookie.Value) || !hostOK {
+			if s.remote && r.Method == http.MethodGet && r.URL.Path == "/" {
+				s.writeLoginPage(w, "")
+				return
+			}
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) writeLoginPage(w http.ResponseWriter, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusUnauthorized)
+	msg := ""
+	if errMsg != "" {
+		msg = `<p class="err">` + html.EscapeString(errMsg) + `</p>`
+	}
+	fmt.Fprintf(w, `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<title>黑听 Hub</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.5 system-ui, "PingFang SC", sans-serif; }
+  body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #0e0e10; color: #ececee; padding: 24px; }
+  form { width: min(340px, 100%%); padding: 24px; border-radius: 14px; background: #19191c; box-shadow: 0 0 0 1px #2e2e33; display: flex; flex-direction: column; gap: 14px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  p { margin: 0; color: #98989f; font-size: 13px; }
+  .err { color: #ff4f3f; }
+  input { height: 42px; padding: 0 12px; border: 1px solid #2e2e33; border-radius: 8px; background: #0e0e10; color: #ececee; font: inherit; }
+  button { height: 42px; border: 0; border-radius: 8px; background: #35d07f; color: #0c1710; font: 600 15px/1 system-ui; cursor: pointer; }
+</style>
+</head>
+<body>
+<form method="post" action="/auth">
+  <h1>黑听 Hub</h1>
+  <p>请输入终端里显示的访问口令。</p>
+  %s
+  <input name="token" type="password" placeholder="访问口令" autocomplete="current-password" required autofocus>
+  <button type="submit">进入</button>
+</form>
+</body>
+</html>`, msg)
+}
+
+func (s *Server) serveCertSetup(ln net.Listener, caDER []byte) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ca.crt", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+		w.Header().Set("Content-Disposition", `attachment; filename="heitinghub-ca.crt"`)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(caDER)
+	})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		target := fmt.Sprintf("https://%s/", net.JoinHostPort(host, strconv.Itoa(s.Port())))
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		fmt.Fprintf(w, `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>安装黑听 Hub 本地证书</title>
+<style>
+  :root { color-scheme: dark; font: 15px/1.6 system-ui, "PingFang SC", sans-serif; }
+  body { margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #0e0e10; color: #ececee; padding: 24px; }
+  main { width: min(460px, 100%%); padding: 26px; border-radius: 16px; background: #19191c; box-shadow: 0 0 0 1px #2e2e33; }
+  h1 { margin: 0 0 8px; font-size: 20px; }
+  p { margin: 0 0 18px; color: #98989f; font-size: 14px; }
+  ol { margin: 0 0 22px; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; }
+  li strong { color: #ececee; }
+  .actions { display: flex; flex-direction: column; gap: 10px; }
+  a.btn { display: grid; place-items: center; height: 44px; border-radius: 10px; text-decoration: none; font-weight: 600; }
+  a.primary { background: #35d07f; color: #0c1710; }
+  a.secondary { background: #232327; color: #ececee; box-shadow: inset 0 0 0 1px #2e2e33; }
+</style>
+</head>
+<body>
+<main>
+  <h1>首次使用：在 iPad 上信任本地证书</h1>
+  <p>只需操作这一次，之后即可直接通过 HTTPS 打开黑听 Hub 并添加到主屏幕。</p>
+  <ol>
+    <li>点下方按钮下载证书，弹出提示时选择<strong>允许</strong>。</li>
+    <li>打开 iPad <strong>设置</strong> → 顶部<strong>已下载描述文件</strong> → 点右上角<strong>安装</strong>。</li>
+    <li>在<strong>设置 → 通用 → 关于本机 → 证书信任设置</strong>里，打开 <strong>HeitingHub Local CA</strong> 的开关。</li>
+  </ol>
+  <div class="actions">
+    <a class="btn primary" href="/ca.crt">1. 下载本地证书</a>
+    <a class="btn secondary" href="%s">2. 信任完成后打开黑听 Hub</a>
+  </div>
+</main>
+</body>
+</html>`, html.EscapeString(target))
+	})
+	if err := http.Serve(ln, mux); err != nil {
+		slog.Error("setup guide server stopped", "err", err)
+	}
 }
 
 func (s *Server) getState(w http.ResponseWriter, _ *http.Request) {
